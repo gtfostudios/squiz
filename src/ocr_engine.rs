@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fast_image_resize as fr;
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, RgbImage};
-use ort::environment::Environment;
+use ort::environment::{Environment, GlobalThreadPoolOptions};
 use ort::ep;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
@@ -50,6 +50,8 @@ struct ScratchBuffers {
     visited: Vec<u8>,
     queue: Vec<usize>,
     boundary: Vec<(f32, f32)>,
+    resizer: fr::Resizer,
+    resize_buf: Vec<u8>,
 }
 
 impl ScratchBuffers {
@@ -58,6 +60,8 @@ impl ScratchBuffers {
             visited: Vec::new(),
             queue: Vec::with_capacity(512),
             boundary: Vec::with_capacity(256),
+            resizer: fr::Resizer::new(),
+            resize_buf: Vec::new(),
         }
     }
 }
@@ -257,11 +261,12 @@ impl OcrEngine {
 
         // 5. Optional 180-degree orientation classifier
         if let Some(cls_sess) = models.cls.as_mut() {
-            run_angle_cls(cls_sess, &mut crops)?;
+            run_angle_cls(cls_sess, &mut models.scratch, &mut crops)?;
         }
 
         // 6. Aspect-ratio-sorted mini-batch PP-OCRv5/v6 recognition
-        let rec_results = run_recognition(&mut models.rec, &models.vocab, &crops)?;
+        let rec_results =
+            run_recognition(&mut models.rec, &models.vocab, &mut models.scratch, &crops)?;
         self.last_used_epoch.store(unix_now(), Ordering::Relaxed);
 
         let mut recognized = Vec::with_capacity(rec_results.len());
@@ -302,10 +307,23 @@ impl OcrEngine {
 
     fn load_models(&self) -> Result<LoadedModels, OcrError> {
         let lib_path = resolve_ort_lib(&self.cfg.lib_dir)?;
+        let threads = self.cfg.threads;
         let env_res = ORT_ENV.get_or_init(|| {
-            ort::init_from(&lib_path)
-                .map_err(|e| format!("Failed loading ONNX Runtime ({}): {e}", lib_path.display()))?
+            // Load libonnxruntime.so BEFORE constructing GlobalThreadPoolOptions (load-dynamic FFI)
+            let builder = ort::init_from(&lib_path)
+                .map_err(|e| format!("Failed loading ONNX Runtime ({}): {e}", lib_path.display()))?;
+            let pool = GlobalThreadPoolOptions::default()
+                .with_intra_threads(threads)
+                .map_err(|e| format!("ORT global intra_threads error: {e}"))?
+                .with_inter_threads(1)
+                .map_err(|e| format!("ORT global inter_threads error: {e}"))?
+                .with_spin_control(false)
+                .map_err(|e| format!("ORT global spin_control error: {e}"))?
+                .with_flush_to_zero()
+                .map_err(|e| format!("ORT global flush_to_zero error: {e}"))?;
+            builder
                 .with_name("squiz")
+                .with_global_thread_pool(pool)
                 .build()
                 .map_err(|e| format!("Failed building ONNX Environment: {e}"))
         });
@@ -319,10 +337,10 @@ impl OcrEngine {
         let cls_path = self.cfg.models_dir.join("cls.onnx");
         let dict_path = self.cfg.models_dir.join("dict.txt");
 
-        let det = build_session(env, &det_path, self.cfg.threads)?;
-        let rec = build_session(env, &rec_path, self.cfg.threads)?;
+        let det = build_session(env, &det_path)?;
+        let rec = build_session(env, &rec_path)?;
         let cls = if self.cfg.use_angle_cls && cls_path.exists() {
-            Some(build_session(env, &cls_path, self.cfg.threads)?)
+            Some(build_session(env, &cls_path)?)
         } else {
             None
         };
@@ -364,27 +382,19 @@ impl OcrEngine {
     }
 }
 
-fn build_session(env: &Environment, path: &Path, threads: usize) -> Result<Session, OcrError> {
-    // Disable CPU memory arena and dynamic memory pattern so variable-shape OCR tensors return to OS
-    // immediately instead of retaining 500+ MB across diverse document dimensions.
+fn build_session(env: &Environment, path: &Path) -> Result<Session, OcrError> {
+    // Share the single ONNX global thread pool across det/rec/cls (halves thread count & glibc arenas)
+    // and disable CPU memory arena hoarding so variable-shape OCR tensors return to the OS.
     Session::builder(env)
         .map_err(|e| OcrError::internal(format!("ORT session builder error: {e}")))?
         .with_execution_providers([ep::CPU::default().with_arena_allocator(false).build()])
         .map_err(|e| OcrError::internal(format!("ORT CPU EP error: {e}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| OcrError::internal(format!("ORT opt level error: {e}")))?
-        .with_intra_threads(threads)
-        .map_err(|e| OcrError::internal(format!("ORT intra_threads error: {e}")))?
-        .with_inter_threads(1)
-        .map_err(|e| OcrError::internal(format!("ORT inter_threads error: {e}")))?
         .with_memory_pattern(false)
         .map_err(|e| OcrError::internal(format!("ORT memory_pattern error: {e}")))?
         .with_config_entry("session.set_denormal_as_zero", "1")
         .map_err(|e| OcrError::internal(format!("ORT denormal config error: {e}")))?
-        .with_config_entry("session.intra_op.allow_spinning", "0")
-        .map_err(|e| OcrError::internal(format!("ORT intra spin config error: {e}")))?
-        .with_config_entry("session.inter_op.allow_spinning", "0")
-        .map_err(|e| OcrError::internal(format!("ORT inter spin config error: {e}")))?
         .commit_from_file(path)
         .map_err(|e| OcrError::internal(format!("Failed loading ONNX {}: {e}", path.display())))
 }
@@ -460,6 +470,32 @@ fn resize_rgb(
         .ok_or_else(|| OcrError::internal("Failed constructing resized RGB image"))
 }
 
+/// Resize an RGB image directly into a reusable scratch buffer using a persistent `fr::Resizer`.
+fn resize_rgb_into<'a>(
+    resizer: &mut fr::Resizer,
+    buf: &'a mut Vec<u8>,
+    src: &'a RgbImage,
+    dst_w: u32,
+    dst_h: u32,
+    filter: fr::FilterType,
+) -> Result<&'a [u8], OcrError> {
+    if src.width() == dst_w && src.height() == dst_h {
+        return Ok(src.as_raw().as_slice());
+    }
+    let src_view =
+        fr::images::ImageRef::new(src.width(), src.height(), src.as_raw(), fr::PixelType::U8x3)
+            .map_err(|e| OcrError::internal(format!("fast_image_resize src error: {e}")))?;
+    let needed = (dst_w as usize) * (dst_h as usize) * 3;
+    buf.resize(needed, 0);
+    let mut dst_view = fr::images::Image::from_slice_u8(dst_w, dst_h, buf, fr::PixelType::U8x3)
+        .map_err(|e| OcrError::internal(format!("fast_image_resize dst error: {e}")))?;
+    let options = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(filter));
+    resizer
+        .resize(&src_view, &mut dst_view, Some(&options))
+        .map_err(|e| OcrError::internal(format!("fast_image_resize failed: {e}")))?;
+    Ok(buf.as_slice())
+}
+
 fn run_detection(
     det: &mut Session,
     scratch: &mut ScratchBuffers,
@@ -478,7 +514,14 @@ fn run_detection(
     let det_w = ((((orig_w as f32 * ratio) / 32.0).round() as u32).max(1)) * 32;
     let det_h = ((((orig_h as f32 * ratio) / 32.0).round() as u32).max(1)) * 32;
 
-    let resized = resize_rgb(img, det_w, det_h, fr::FilterType::Bilinear)?;
+    let resized_raw = resize_rgb_into(
+        &mut scratch.resizer,
+        &mut scratch.resize_buf,
+        img,
+        det_w,
+        det_h,
+        fr::FilterType::Bilinear,
+    )?;
 
     // 2. Pack NCHW f32 tensor (ImageNet mean/std in BGR order) using autovectorizable chunks_exact(3)
     let hw = (det_w as usize) * (det_h as usize);
@@ -488,7 +531,7 @@ fn run_detection(
     const INV255: f32 = 1.0 / 255.0;
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const INV_STD: [f32; 3] = [1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225];
-    for (i, px) in resized.as_raw().chunks_exact(3).enumerate() {
+    for (i, px) in resized_raw.chunks_exact(3).enumerate() {
         ch_b[i] = (px[2] as f32 * INV255 - MEAN[0]) * INV_STD[0];
         ch_g[i] = (px[1] as f32 * INV255 - MEAN[1]) * INV_STD[1];
         ch_r[i] = (px[0] as f32 * INV255 - MEAN[2]) * INV_STD[2];
@@ -945,7 +988,11 @@ fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbImage> {
     RgbImage::from_raw(dst_w, dst_h, dst_buf)
 }
 
-fn run_angle_cls(cls: &mut Session, crops: &mut [(usize, RgbImage)]) -> Result<(), OcrError> {
+fn run_angle_cls(
+    cls: &mut Session,
+    scratch: &mut ScratchBuffers,
+    crops: &mut [(usize, RgbImage)],
+) -> Result<(), OcrError> {
     const CLS_BATCH: usize = 16;
     let hw = (CLS_IMG_W as usize) * (CLS_IMG_H as usize);
 
@@ -956,8 +1003,14 @@ fn run_angle_cls(cls: &mut Session, crops: &mut [(usize, RgbImage)]) -> Result<(
         for (b, (_, crop)) in chunk.iter().enumerate() {
             let ratio = crop.width() as f32 / crop.height().max(1) as f32;
             let resized_w = ((CLS_IMG_H as f32 * ratio).ceil() as u32).clamp(1, CLS_IMG_W);
-            let resized = resize_rgb(crop, resized_w, CLS_IMG_H, fr::FilterType::Bilinear)?;
-            let raw = resized.as_raw();
+            let raw = resize_rgb_into(
+                &mut scratch.resizer,
+                &mut scratch.resize_buf,
+                crop,
+                resized_w,
+                CLS_IMG_H,
+                fr::FilterType::Bilinear,
+            )?;
             let base = b * 3 * hw;
 
             for y in 0..CLS_IMG_H as usize {
@@ -996,6 +1049,7 @@ fn run_angle_cls(cls: &mut Session, crops: &mut [(usize, RgbImage)]) -> Result<(
 fn run_recognition(
     rec: &mut Session,
     vocab: &[String],
+    scratch: &mut ScratchBuffers,
     crops: &[(usize, RgbImage)],
 ) -> Result<Vec<(usize, String, f32)>, OcrError> {
     // 1. Sort crop indices by target width so adaptive mini-batches minimize zero-padding & peak tensor RAM
@@ -1012,21 +1066,20 @@ fn run_recognition(
 
     let mut results = Vec::with_capacity(crops.len());
 
-    // 2. Tight width-aware mini-batches minimize zero-padding FLOPs and peak CPU tensor RAM
+    // 2. Batch similar-width lines (spread <= 1.25x) so GEMM amortizes rec.onnx weight loads across lines
     let mut cursor = 0usize;
     while cursor < items.len() {
         let first_w = items[cursor].1;
-        let cap = if first_w <= 480 {
+        let cap = if first_w <= 640 {
+            6
+        } else if first_w <= 1600 {
             4
-        } else if first_w <= 960 {
-            2
         } else {
-            1
+            2
         };
         let mut end = (cursor + 1).min(items.len());
         while end < items.len() && (end - cursor) < cap {
-            // Avoid padding a batch by more than 35% wasted width on CPU
-            if (items[end].1 as f32) > (first_w as f32 * 1.35).max(160.0) {
+            if (items[end].1 as f32) > (first_w as f32 * 1.25).max(160.0) {
                 break;
             }
             end += 1;
@@ -1042,8 +1095,14 @@ fn run_recognition(
 
         for (b, &(ci, tw)) in batch.iter().enumerate() {
             let crop = &crops[ci].1;
-            let resized = resize_rgb(crop, tw, REC_IMG_H, fr::FilterType::Bilinear)?;
-            let raw = resized.as_raw();
+            let raw = resize_rgb_into(
+                &mut scratch.resizer,
+                &mut scratch.resize_buf,
+                crop,
+                tw,
+                REC_IMG_H,
+                fr::FilterType::Bilinear,
+            )?;
             let base = b * 3 * hw;
 
             for y in 0..REC_IMG_H as usize {

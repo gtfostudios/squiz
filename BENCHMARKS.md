@@ -1,6 +1,6 @@
 # Benchmarks
 
-All measurements below were collected on a Raspberry Pi 5 (ARM Cortex-A76 `aarch64`, 4 cores, Linux 7.0) with `squiz v0.3.1` compiled via `cargo build --release` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`).
+All measurements below were collected on a Raspberry Pi 5 (ARM Cortex-A76 `aarch64`, 4 cores, Linux 7.0) with `squiz v0.3.2` compiled via `cargo build --release` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`).
 
 ## Test Environment
 
@@ -18,11 +18,12 @@ All measurements below were collected on a Raspberry Pi 5 (ARM Cortex-A76 `aarch
 | Workload | Metric | Measured Result |
 | :--- | :--- | :--- |
 | Binary size | Stripped release ELF (`aarch64`) | **10.6 MiB** (`11,148,128` bytes) |
-| Daemon idle (`squiz serve`) | Resident RAM (`VmRSS`) before first OCR | **15.2 MiB** (`15,572 kB`, 5 threads) |
-| Daemon warm (after clean + skewed OCR runs) | Resident RAM (`VmRSS`) / Peak (`VmHWM`) | **117.2 MiB** / **130.5 MiB** |
-| First OCR request (cold models) | 800x200 PNG, 2 lines of text (`libonnxruntime.so` + model load + inference) | **768 ms** (99.1% avg confidence) |
-| Warm OCR request (median of 3) | 800x200 PNG, 2 lines of text (runs: 465, 481, 466 ms) | **466 ms** (99.1% avg confidence) |
-| Warm tilted OCR request | 900x260 PNG rotated 6 degrees (3 lines, 4-point warp) | **765 ms** (99.1% avg confidence) |
+| Daemon idle (`squiz serve`) | Resident RAM (`VmRSS`) before first OCR | **12.1 MiB** (`12,356 kB`, 3 threads) |
+| Daemon warm (after clean + skewed OCR runs) | Resident RAM (`VmRSS`) / Peak (`VmHWM`) | **95.8 MiB** / **125.7 MiB** (8 threads) |
+| First OCR request (cold models) | 800x200 PNG, 2 lines of text (`libonnxruntime.so` + model load + inference) | **808 ms** (99.3% avg confidence) |
+| Warm OCR request (median) | 800x200 PNG, 2 lines of text (runs: 447, 455 ms) | **447 ms** (99.3% avg confidence) |
+| Warm tilted OCR request | 900x260 PNG rotated 6 degrees (3 lines, 4-point warp) | **953 ms** (99.7% avg confidence) |
+| Full-page A4 scan (warm) | 1654x2339 PNG, 15 full-width lines (180 words) | **5,769 ms** (98.8% avg confidence, 132 MiB RSS) |
 | Built-in HTML / CSV / TXT fixtures | `squiz selftest` per-file conversion | **< 1 ms** (`0 ms` reported) |
 
 ## Comparison Against Typical Python OCR Sidecars
@@ -35,21 +36,21 @@ Typical Python FastAPI + PyMuPDF + RapidOCR + MarkItDown + pandas/openpyxl sidec
 - **No ONNX arena hoarding:** CPU sessions disable `arena_allocator` and `memory_pattern`, keeping warm RSS around 88 to 92 MiB across repeated runs.
 - **Idle session unloading:** After `idle_unload_secs` (default 600 seconds), ONNX sessions drop automatically so memory returns to the OS between bursts.
 
-## Synthetic 6-Tier Benchmark (`benchmarks/run_bench.py`, `v0.2.0` vs `v0.3.1`)
+## Synthetic 6-Tier Benchmark (`benchmarks/run_bench.py`, `v0.2.0` vs `v0.3.2`)
 
 Cold CLI invocations per file (3 runs each, ARM Cortex-A76 `aarch64`, 4 cores):
 
-| Fixture | `v0.2.0` Median | `v0.3.1` Median | `v0.2.0` Accuracy / Check | `v0.3.1` Accuracy / Check |
+| Fixture | `v0.2.0` Median | `v0.3.2` Median | `v0.2.0` Accuracy / Check | `v0.3.2` Accuracy / Check |
 | :--- | ---: | ---: | :--- | :--- |
-| `digital_single.pdf` | 11.8 ms | **12.3 ms** | Pass | Pass |
-| `digital_twocol.pdf` | 11.6 ms | **11.3 ms** | Reading order: **Fail** | Reading order: **Pass** (XY-Cut) |
-| `sample.docx` | 6.1 ms | **5.3 ms** | Pass | Pass |
-| `sample.pptx` | 5.2 ms | **4.8 ms** | Pass | Pass |
-| `sample.epub` | 5.3 ms | **4.8 ms** | Pass | Pass |
-| `sample_200rows.csv` | 5.2 ms | **5.2 ms** | Pass | Pass |
-| `article.html` | 5.1 ms | **5.2 ms** | Pass | Pass |
-| `clean_report.png` | 1,069 ms | **1,353 ms** *(466 ms warm)* | `1.000` Token-F1 | `1.000` Token-F1 |
-| `skewed_invoice.png` (6 deg tilt) | 670 ms | **1,925 ms** *(765 ms warm)* | `0.000` Token-F1 | **`1.000` Token-F1** (4-point warp) |
+| `digital_single.pdf` | 11.8 ms | **10.0 ms** | Pass | Pass |
+| `digital_twocol.pdf` | 11.6 ms | **10.1 ms** | Reading order: **Fail** | Reading order: **Pass** (XY-Cut) |
+| `sample.docx` | 6.1 ms | **3.3 ms** | Pass | Pass |
+| `sample.pptx` | 5.2 ms | **3.0 ms** | Pass | Pass |
+| `sample.epub` | 5.3 ms | **3.2 ms** | Pass | Pass |
+| `sample_200rows.csv` | 5.2 ms | **3.4 ms** | Pass | Pass |
+| `article.html` | 5.1 ms | **3.2 ms** | Pass | Pass |
+| `clean_report.png` | 1,069 ms | **1,154 ms** *(447 ms warm)* | `1.000` Token-F1 | `1.000` Token-F1 |
+| `skewed_invoice.png` (6 deg tilt) | 670 ms | **1,480 ms** *(953 ms warm)* | `0.000` Token-F1 | **`1.000` Token-F1** (4-point warp) |
 
 Reproduce anytime with:
 

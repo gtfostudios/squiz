@@ -4,6 +4,13 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-26
+
+### Changed
+- **Zero-Tokio sync CLI & lean 2-worker daemon (`src/main.rs`):** `squiz convert`, `init`, and `selftest` run synchronously with zero Tokio runtime overhead (~2x faster Office/HTML/CSV CLI latency at 3.0 to 3.4 ms; 10.0 ms digital PDFs), while `squiz serve` uses 2 Tokio worker threads, cutting idle daemon RSS to **12.1 MiB** (3 threads).
+- **Shared ONNX global thread pool (`src/ocr_engine.rs`):** `det`, `rec`, and `cls` now share a single `GlobalThreadPoolOptions` pool with `spin_control(false)` and hardware `flush_to_zero()`, cutting warm daemon thread count from 13 to 8 and warm RSS from 117.2 MiB to **95.8 MiB**.
+- **Wide-line GEMM batching & persistent `Resizer` (`src/ocr_engine.rs`):** Reused one `fast_image_resize::Resizer` + pixel scratch buffer across all crops and enabled 4-line batching for wide A4 lines (`<= 1600 px`, `1.25x` spread), cutting full-page 15-line A4 scan latency by **2.2x** (`12.8 s` -> `5.77 s`) and warm clean PNG OCR to **447 ms**.
+
 ## [0.3.1] - 2026-12-26
 
 ### Changed

@@ -92,31 +92,35 @@ struct UrlConvertPayload {
     chunk_max_chars: Option<usize>,
 }
 
-#[tokio::main]
-async fn main() {
+fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
+    // Lean 2-worker async runtime for loopback HTTP/MCP/setup (avoids 4-32 idle worker threads)
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed initializing Tokio runtime: {e}"))
+}
+
+fn main() {
     let cli = Cli::parse();
     let cfg_path = cli.config.as_deref();
 
     let result: Result<(), String> = match cli.command {
-        None => match AppConfig::load(cfg_path, None, None, None, None) {
-            Ok(cfg) => run_server(cfg).await,
-            Err(e) => Err(e),
-        },
+        None => AppConfig::load(cfg_path, None, None, None, None)
+            .and_then(|cfg| build_tokio_runtime()?.block_on(run_server(cfg))),
         Some(Commands::Serve {
             host,
             port,
             lib_dir,
             models_dir,
-        }) => match AppConfig::load(
+        }) => AppConfig::load(
             cfg_path,
             host.as_deref(),
             port,
             lib_dir.as_deref(),
             models_dir.as_deref(),
-        ) {
-            Ok(cfg) => run_server(cfg).await,
-            Err(e) => Err(e),
-        },
+        )
+        .and_then(|cfg| build_tokio_runtime()?.block_on(run_server(cfg))),
         Some(Commands::Convert {
             file,
             mode,
@@ -165,7 +169,16 @@ async fn main() {
             skip_models,
             dry_run,
             force,
-        }) => run_setup(&dir, &lang, skip_libs, skip_models, dry_run, force).await,
+        }) => build_tokio_runtime().and_then(|rt| {
+            rt.block_on(run_setup(
+                &dir,
+                &lang,
+                skip_libs,
+                skip_models,
+                dry_run,
+                force,
+            ))
+        }),
         Some(Commands::Init { output, force }) => run_init(&output, force),
         Some(Commands::Selftest {
             dir,
@@ -181,20 +194,20 @@ async fn main() {
             Ok(cfg) => run_selftest(&cfg, &dir),
             Err(e) => Err(e),
         },
-        Some(Commands::Status { url, json }) => run_status(&url, json).await,
+        Some(Commands::Status { url, json }) => {
+            build_tokio_runtime().and_then(|rt| rt.block_on(run_status(&url, json)))
+        }
         Some(Commands::Mcp {
             lib_dir,
             models_dir,
-        }) => match AppConfig::load(
+        }) => AppConfig::load(
             cfg_path,
             None,
             None,
             lib_dir.as_deref(),
             models_dir.as_deref(),
-        ) {
-            Ok(cfg) => run_mcp_stdio(cfg).await,
-            Err(e) => Err(e),
-        },
+        )
+        .and_then(|cfg| build_tokio_runtime()?.block_on(run_mcp_stdio(cfg))),
     };
 
     if let Err(err) = result {
