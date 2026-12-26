@@ -4,6 +4,12 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-26
+
+### Changed
+- **Lazy `PdfEngine` worker & `reqwest::Client` initialization:** Avoids spawning the PDFium thread on non-PDF CLI runs and avoids allocating TLS root stores until `/convert-url` is called, cutting idle daemon RSS from `18.8 MiB` to `15.2 MiB` (5 threads) and trimming Office/HTML CLI latency by ~20%.
+- **ONNX Runtime CPU tuning & buffer reuse:** Disabled ORT intra/inter-op spin-wait (`allow_spinning = 0`), replaced the separate DBNet `mask` allocation with a single reused `visited` bitmap + reused BFS/boundary scratch buffers, unrolled the 3-channel bilinear warp, and tightened CPU recognition mini-batch padding (`1.35x` max width spread). Cuts warm PNG OCR latency by **23%** (`607 ms` -> `466 ms`) and cold CLI OCR by **35%**.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

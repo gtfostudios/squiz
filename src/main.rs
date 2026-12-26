@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Multipart, Request, State};
@@ -36,7 +36,16 @@ struct AppState {
     job_semaphore: Semaphore,
     ocr: Arc<OcrEngine>,
     pdf: Arc<PdfEngine>,
-    http_client: Client,
+    http_client: OnceLock<Result<Client, String>>,
+}
+
+impl AppState {
+    fn get_http_client(&self) -> Result<&Client, OcrError> {
+        let res = self
+            .http_client
+            .get_or_init(|| build_safe_http_client().map_err(|e| e.detail));
+        res.as_ref().map_err(|msg| OcrError::internal(msg.clone()))
+    }
 }
 
 struct ActiveJobGuard<'a> {
@@ -206,9 +215,6 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         cfg.ocr_dpi,
         Arc::clone(&ocr),
     ));
-    let http_client =
-        build_safe_http_client().map_err(|e| format!("HTTP client error: {}", e.detail))?;
-
     let state = Arc::new(AppState {
         started_at: Instant::now(),
         max_file_bytes: cfg.max_file_bytes,
@@ -218,7 +224,7 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         job_semaphore: Semaphore::new(cfg.max_concurrent),
         ocr: Arc::clone(&ocr),
         pdf,
-        http_client,
+        http_client: OnceLock::new(),
     });
 
     if cfg.idle_unload_secs > 0 {
@@ -429,8 +435,9 @@ async fn convert_url_handler(
     let single_column = body.single_column.unwrap_or(false);
     let chunk_max_chars = body.chunk_max_chars.unwrap_or(1200);
 
+    let http_client = state.get_http_client()?;
     let (final_url, filename, content_type, raw) =
-        fetch_public_url(&state.http_client, &raw_url, state.max_file_bytes).await?;
+        fetch_public_url(http_client, &raw_url, state.max_file_bytes).await?;
 
     let _permit = state
         .job_semaphore

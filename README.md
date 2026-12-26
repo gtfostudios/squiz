@@ -4,7 +4,7 @@ A standalone, privacy-first Rust OCR and document-to-Markdown engine. Point `squ
 
 Named after the Australian slang *"have a squiz"* (take a close look).
 
-**Current status:** Pre-1.0 (`v0.3.0`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.3.1`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Commands & API](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -24,16 +24,16 @@ We built `squiz` around three practical goals:
 
 ## Measured Numbers
 
-Measured on a Raspberry Pi 5 (ARM Cortex-A76 `aarch64`, 4 cores, Linux 7.0) with `squiz v0.3.0` (`cargo build --release`).
+Measured on a Raspberry Pi 5 (ARM Cortex-A76 `aarch64`, 4 cores, Linux 7.0) with `squiz v0.3.1` (`cargo build --release`).
 
 | Metric | Typical Python OCR Sidecar | `squiz` (Rust) | Result |
 | :--- | :--- | :--- | :--- |
-| Idle daemon RAM (`VmRSS`) | 400 to 900 MiB | **18.8 MiB** | 20x to 45x lower idle RAM |
-| Warm OCR RAM (`VmRSS` / peak `VmHWM`) | 600 to 1,200+ MiB | **88.3 MiB / 103.9 MiB** | Bounded memory, auto-unloads when idle |
+| Idle daemon RAM (`VmRSS`) | 400 to 900 MiB | **15.2 MiB** (5 threads) | 25x to 55x lower idle RAM |
+| Warm OCR RAM (`VmRSS` / peak `VmHWM`) | 600 to 1,200+ MiB | **117 MiB / 130 MiB** | Bounded memory, auto-unloads when idle |
 | Installed binary size | 600+ MiB virtualenv | **11 MiB** (+ ~46 MiB libs/models) | Single stripped ELF binary |
-| Clean & 6-deg tilted PNG OCR | ~700 to 1,200 ms | **1.000 Token-F1** (607 ms warm) | Pure-Rust 4-point rotated crop (zero OpenCV) |
-| Digital PDF (1-col & 2-col, cold CLI) | 150 to 400 ms | **12.6 ms** | XY-Cut multi-column reading order + GFM tables |
-| DOCX / PPTX / EPUB / CSV / HTML (cold CLI) | 80 to 300 ms | **5.9 to 6.6 ms** | Native Rust parsers, zero Python startup |
+| Clean & 6-deg tilted PNG OCR | ~700 to 1,200 ms | **466 ms warm** / **1.000 Token-F1** | Pure-Rust 4-point rotated crop (zero OpenCV) |
+| Digital PDF (1-col & 2-col, cold CLI) | 150 to 400 ms | **11.3 to 12.3 ms** | XY-Cut multi-column reading order + GFM tables |
+| DOCX / PPTX / EPUB / CSV / HTML (cold CLI) | 80 to 300 ms | **4.8 to 5.3 ms** | Native Rust parsers, zero Python startup |
 
 *(One honest trade-off: `squiz` runs CPU-only ONNX Runtime by default and uses geometric column clustering rather than a heavy neural table-transformer model. For dense academic papers with nested LaTeX math or GPU-scale batching, a GPU VLM or TableFormer pipeline will still win on complex scientific layouts.)*
 
@@ -124,6 +124,6 @@ To test against your own real PDFs, receipts, or scans without risking committin
 
 ## Help Us Test & License
 
-`squiz` is pre-1.0 (`v0.3.0`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
+`squiz` is pre-1.0 (`v0.3.1`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
 
 For security reports, see [SECURITY.md](SECURITY.md). Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

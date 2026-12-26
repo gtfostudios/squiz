@@ -46,11 +46,28 @@ pub struct OcrEngineConfig {
     pub idle_unload_secs: u64,
 }
 
+struct ScratchBuffers {
+    visited: Vec<u8>,
+    queue: Vec<usize>,
+    boundary: Vec<(f32, f32)>,
+}
+
+impl ScratchBuffers {
+    fn new() -> Self {
+        Self {
+            visited: Vec::new(),
+            queue: Vec::with_capacity(512),
+            boundary: Vec::with_capacity(256),
+        }
+    }
+}
+
 struct LoadedModels {
     det: Session,
     cls: Option<Session>,
     rec: Session,
     vocab: Vec<String>,
+    scratch: ScratchBuffers,
 }
 
 pub struct OcrEngine {
@@ -215,7 +232,12 @@ impl OcrEngine {
             .ok_or_else(|| OcrError::internal("OCR models unavailable"))?;
 
         // 3. Detect oriented 4-point text regions with PP-OCRv4 DBNet
-        let quads = run_detection(&mut models.det, img, self.cfg.det_limit_side)?;
+        let quads = run_detection(
+            &mut models.det,
+            &mut models.scratch,
+            img,
+            self.cfg.det_limit_side,
+        )?;
         if quads.is_empty() {
             self.last_used_epoch.store(unix_now(), Ordering::Relaxed);
             return Ok((String::new(), None, Vec::new()));
@@ -337,6 +359,7 @@ impl OcrEngine {
             cls,
             rec,
             vocab,
+            scratch: ScratchBuffers::new(),
         })
     }
 }
@@ -358,6 +381,10 @@ fn build_session(env: &Environment, path: &Path, threads: usize) -> Result<Sessi
         .map_err(|e| OcrError::internal(format!("ORT memory_pattern error: {e}")))?
         .with_config_entry("session.set_denormal_as_zero", "1")
         .map_err(|e| OcrError::internal(format!("ORT denormal config error: {e}")))?
+        .with_config_entry("session.intra_op.allow_spinning", "0")
+        .map_err(|e| OcrError::internal(format!("ORT intra spin config error: {e}")))?
+        .with_config_entry("session.inter_op.allow_spinning", "0")
+        .map_err(|e| OcrError::internal(format!("ORT inter spin config error: {e}")))?
         .commit_from_file(path)
         .map_err(|e| OcrError::internal(format!("Failed loading ONNX {}: {e}", path.display())))
 }
@@ -435,6 +462,7 @@ fn resize_rgb(
 
 fn run_detection(
     det: &mut Session,
+    scratch: &mut ScratchBuffers,
     img: &RgbImage,
     limit_side: u32,
 ) -> Result<Vec<OrientedQuad>, OcrError> {
@@ -487,6 +515,7 @@ fn run_detection(
         out_h,
         orig_w as f32,
         orig_h as f32,
+        scratch,
     ))
 }
 
@@ -496,29 +525,26 @@ fn extract_dbnet_quads(
     h: usize,
     orig_w: f32,
     orig_h: f32,
+    scratch: &mut ScratchBuffers,
 ) -> Vec<OrientedQuad> {
     let n = w * h;
     if prob.len() < n || w == 0 || h == 0 {
         return Vec::new();
     }
 
-    let mut mask = vec![0u8; n];
-    for i in 0..n {
-        if prob[i] > DET_THRESH {
-            mask[i] = 1;
-        }
-    }
-
-    let mut visited = vec![0u8; n];
-    let mut queue: Vec<usize> = Vec::with_capacity(512);
-    let mut boundary: Vec<(f32, f32)> = Vec::with_capacity(256);
+    // Reuse a single visited bitmap (zero separate mask allocation)
+    scratch.visited.clear();
+    scratch.visited.resize(n, 0);
+    let visited = &mut scratch.visited;
+    let queue = &mut scratch.queue;
+    let boundary = &mut scratch.boundary;
     let mut quads: Vec<OrientedQuad> = Vec::new();
 
     let scale_x = orig_w / w as f32;
     let scale_y = orig_h / h as f32;
 
     for start in 0..n {
-        if mask[start] == 0 || visited[start] != 0 {
+        if prob[start] <= DET_THRESH || visited[start] != 0 {
             continue;
         }
         visited[start] = 1;
@@ -556,7 +582,7 @@ fn extract_dbnet_quads(
             let mut is_border = x == 0 || x + 1 == w || y == 0 || y + 1 == h;
             if x > 0 {
                 let nb = idx - 1;
-                if mask[nb] == 0 {
+                if prob[nb] <= DET_THRESH {
                     is_border = true;
                 } else if visited[nb] == 0 {
                     visited[nb] = 1;
@@ -565,7 +591,7 @@ fn extract_dbnet_quads(
             }
             if x + 1 < w {
                 let nb = idx + 1;
-                if mask[nb] == 0 {
+                if prob[nb] <= DET_THRESH {
                     is_border = true;
                 } else if visited[nb] == 0 {
                     visited[nb] = 1;
@@ -574,7 +600,7 @@ fn extract_dbnet_quads(
             }
             if y > 0 {
                 let nb = idx - w;
-                if mask[nb] == 0 {
+                if prob[nb] <= DET_THRESH {
                     is_border = true;
                 } else if visited[nb] == 0 {
                     visited[nb] = 1;
@@ -583,7 +609,7 @@ fn extract_dbnet_quads(
             }
             if y + 1 < h {
                 let nb = idx + w;
-                if mask[nb] == 0 {
+                if prob[nb] <= DET_THRESH {
                     is_border = true;
                 } else if visited[nb] == 0 {
                     visited[nb] = 1;
@@ -609,7 +635,7 @@ fn extract_dbnet_quads(
         }
 
         // Fit minimum-area oriented rectangle via convex hull + rotating calipers, then unclip
-        let rect = min_area_rect(&boundary);
+        let rect = min_area_rect(boundary);
         let unclipped = unclip_oriented_rect(rect, DET_UNCLIP_RATIO);
         let ordered = order_quad_points(unclipped);
 
@@ -828,10 +854,10 @@ fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbImage> {
         return None;
     }
 
-    // Fast path for axis-aligned horizontal boxes (avoids bilinear resampling overhead)
+    // Fast path for axis-aligned horizontal boxes (< ~2 deg tilt avoids bilinear resampling)
     let dy_top = (tr.1 - tl.1).abs();
     let dx_top = (tr.0 - tl.0).abs().max(1.0);
-    if dy_top / dx_top < 0.025 && (bl.0 - tl.0).abs() / (bl.1 - tl.1).abs().max(1.0) < 0.025 {
+    if dy_top / dx_top < 0.035 && (bl.0 - tl.0).abs() / (bl.1 - tl.1).abs().max(1.0) < 0.035 {
         let x1 = (q.x1.floor() as i32 - 2).clamp(0, img.width() as i32 - 1) as u32;
         let y1 = (q.y1.floor() as i32 - 2).clamp(0, img.height() as i32 - 1) as u32;
         let x2 = (q.x2.ceil() as i32 + 2).clamp(1, img.width() as i32) as u32;
@@ -895,13 +921,24 @@ fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbImage> {
             let w11 = fx * fy;
 
             let d = row_off + (x as usize) * 3;
-            for c in 0..3 {
-                let val = src_raw[i00 + c] as f32 * w00
-                    + src_raw[i10 + c] as f32 * w10
-                    + src_raw[i01 + c] as f32 * w01
-                    + src_raw[i11 + c] as f32 * w11;
-                dst_buf[d + c] = val.round().clamp(0.0, 255.0) as u8;
-            }
+            dst_buf[d] = (src_raw[i00] as f32 * w00
+                + src_raw[i10] as f32 * w10
+                + src_raw[i01] as f32 * w01
+                + src_raw[i11] as f32 * w11)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst_buf[d + 1] = (src_raw[i00 + 1] as f32 * w00
+                + src_raw[i10 + 1] as f32 * w10
+                + src_raw[i01 + 1] as f32 * w01
+                + src_raw[i11 + 1] as f32 * w11)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst_buf[d + 2] = (src_raw[i00 + 2] as f32 * w00
+                + src_raw[i10 + 2] as f32 * w10
+                + src_raw[i01 + 2] as f32 * w01
+                + src_raw[i11 + 2] as f32 * w11)
+                .round()
+                .clamp(0.0, 255.0) as u8;
         }
     }
 
@@ -975,20 +1012,21 @@ fn run_recognition(
 
     let mut results = Vec::with_capacity(crops.len());
 
-    // 2. Partition into width-aware mini-batches (narrow<=640: 6, medium<=1400: 2, wide>1400: 1)
+    // 2. Tight width-aware mini-batches minimize zero-padding FLOPs and peak CPU tensor RAM
     let mut cursor = 0usize;
     while cursor < items.len() {
         let first_w = items[cursor].1;
-        let cap = if first_w <= 640 {
-            6
-        } else if first_w <= 1400 {
+        let cap = if first_w <= 480 {
+            4
+        } else if first_w <= 960 {
             2
         } else {
             1
         };
         let mut end = (cursor + 1).min(items.len());
         while end < items.len() && (end - cursor) < cap {
-            if items[end].1 > first_w.saturating_mul(2).max(256) {
+            // Avoid padding a batch by more than 35% wasted width on CPU
+            if (items[end].1 as f32) > (first_w as f32 * 1.35).max(160.0) {
                 break;
             }
             end += 1;

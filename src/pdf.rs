@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 
 use image::RgbImage;
@@ -27,52 +27,72 @@ struct PdfRequest {
 }
 
 pub struct PdfEngine {
-    tx: mpsc::Sender<PdfRequest>,
+    lib_dir: PathBuf,
+    max_pdf_pages: usize,
+    ocr_dpi: u16,
+    ocr_engine: Arc<OcrEngine>,
+    tx: OnceLock<mpsc::Sender<PdfRequest>>,
 }
 
 impl PdfEngine {
-    /// Spawn the dedicated PDFium worker thread. Initializes `libpdfium.so` lazily on first PDF.
+    /// Create a lazy PDFium engine handle. The dedicated worker thread and `libpdfium.so`
+    /// are only initialized on the first PDF request (zero thread/RAM cost for non-PDF runs).
     pub fn spawn(
         lib_dir: PathBuf,
         max_pdf_pages: usize,
         ocr_dpi: u16,
         ocr_engine: Arc<OcrEngine>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<PdfRequest>();
-        thread::Builder::new()
-            .name("pdfium-worker".to_string())
-            .spawn(move || {
-                let mut pdfium: Option<Pdfium> = None;
-                while let Ok(req) = rx.recv() {
-                    if pdfium.is_none() {
-                        match load_pdfium(&lib_dir) {
-                            Ok(p) => pdfium = Some(p),
-                            Err(e) => {
-                                let _ = req.reply.send(Err(e));
-                                continue;
+        Self {
+            lib_dir,
+            max_pdf_pages,
+            ocr_dpi,
+            ocr_engine,
+            tx: OnceLock::new(),
+        }
+    }
+
+    fn sender(&self) -> &mpsc::Sender<PdfRequest> {
+        self.tx.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<PdfRequest>();
+            let lib_dir = self.lib_dir.clone();
+            let max_pdf_pages = self.max_pdf_pages;
+            let ocr_dpi = self.ocr_dpi;
+            let ocr_engine = Arc::clone(&self.ocr_engine);
+            thread::Builder::new()
+                .name("pdfium-worker".to_string())
+                .spawn(move || {
+                    let mut pdfium: Option<Pdfium> = None;
+                    while let Ok(req) = rx.recv() {
+                        if pdfium.is_none() {
+                            match load_pdfium(&lib_dir) {
+                                Ok(p) => pdfium = Some(p),
+                                Err(e) => {
+                                    let _ = req.reply.send(Err(e));
+                                    continue;
+                                }
                             }
                         }
+                        let res = match pdfium.as_ref() {
+                            Some(p) => process_pdf(
+                                p,
+                                &req.raw,
+                                req.mode,
+                                req.page_spec.as_deref(),
+                                max_pdf_pages,
+                                ocr_dpi,
+                                req.single_column,
+                                req.include_boxes,
+                                &ocr_engine,
+                            ),
+                            None => Err(OcrError::internal("PDFium failed to initialize")),
+                        };
+                        let _ = req.reply.send(res);
                     }
-                    let res = match pdfium.as_ref() {
-                        Some(p) => process_pdf(
-                            p,
-                            &req.raw,
-                            req.mode,
-                            req.page_spec.as_deref(),
-                            max_pdf_pages,
-                            ocr_dpi,
-                            req.single_column,
-                            req.include_boxes,
-                            &ocr_engine,
-                        ),
-                        None => Err(OcrError::internal("PDFium failed to initialize")),
-                    };
-                    let _ = req.reply.send(res);
-                }
-            })
-            .unwrap_or_else(|e| panic!("failed spawning pdfium worker thread: {e}"));
-
-        Self { tx }
+                })
+                .unwrap_or_else(|e| panic!("failed spawning pdfium worker thread: {e}"));
+            tx
+        })
     }
 
     pub fn convert_pdf_bytes(
@@ -84,7 +104,7 @@ impl PdfEngine {
         include_boxes: bool,
     ) -> Result<ConversionResult, OcrError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.sender()
             .send(PdfRequest {
                 raw,
                 mode,
