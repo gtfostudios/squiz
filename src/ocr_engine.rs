@@ -310,8 +310,9 @@ impl OcrEngine {
         let threads = self.cfg.threads;
         let env_res = ORT_ENV.get_or_init(|| {
             // Load libonnxruntime.so BEFORE constructing GlobalThreadPoolOptions (load-dynamic FFI)
-            let builder = ort::init_from(&lib_path)
-                .map_err(|e| format!("Failed loading ONNX Runtime ({}): {e}", lib_path.display()))?;
+            let builder = ort::init_from(&lib_path).map_err(|e| {
+                format!("Failed loading ONNX Runtime ({}): {e}", lib_path.display())
+            })?;
             let pool = GlobalThreadPoolOptions::default()
                 .with_intra_threads(threads)
                 .map_err(|e| format!("ORT global intra_threads error: {e}"))?
