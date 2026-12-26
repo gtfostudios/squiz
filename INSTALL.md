@@ -1,0 +1,100 @@
+# Installing `squiz`
+
+`squiz` compiles to a single native binary and dynamically loads ONNX Runtime (`libonnxruntime.so`) and PDFium (`libpdfium.so`) at runtime when you process images or PDFs. Office, HTML, CSV, RTF, and plain-text conversions work with zero shared libraries installed.
+
+## 1. Prerequisites
+
+- Rust 1.82 or newer (`cargo`, `rustc`)
+- Linux `x86_64` or `aarch64` (for automated `squiz setup` downloads of ONNX Runtime and PDFium)
+
+## 2. Build from Source
+
+```bash
+git clone https://github.com/gtfostudios/squiz.git
+cd squiz
+cargo build --release
+```
+
+The release binary is written to `target/release/squiz`.
+
+To install it system-wide:
+
+```bash
+sudo install -m 0755 target/release/squiz /usr/local/bin/squiz
+```
+
+## 3. Download Runtime Libraries and OCR Models
+
+Runtime shared libraries (`libonnxruntime.so`, `libpdfium.so`, about 33 MiB) and PP-OCRv4/v5 English ONNX weights (about 13 MiB) are intentionally excluded from Git.
+
+For a per-user install (no root required):
+
+```bash
+# Preview URLs and destination paths first
+squiz setup --dir ~/.local/share/squiz --dry-run
+
+# Download and unpack ONNX Runtime, PDFium, and PP-OCRv4/v5 models
+squiz setup --dir ~/.local/share/squiz
+```
+
+When `/opt/squiz` does not exist, `squiz` automatically checks `~/.local/share/squiz/{lib,models}` (or `$XDG_DATA_HOME/squiz`).
+
+For a system-wide daemon install:
+
+```bash
+sudo squiz setup --dir /opt/squiz
+```
+
+## 4. Configuration
+
+Generate a commented config file:
+
+```bash
+squiz init --output squiz.toml
+```
+
+Configuration precedence (highest wins):
+1. CLI flags (`--host`, `--port`, `--lib-dir`, `--models-dir`)
+2. `SQUIZ_*` environment variables (legacy `OCR_*` variables are also accepted as a fallback)
+3. TOML config file (`--config`, `./squiz.toml`, or `/etc/squiz/config.toml`)
+4. Built-in defaults (`127.0.0.1:8083`, `/opt/squiz/{lib,models}` with `~/.local/share/squiz` fallback)
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `SQUIZ_HOST` | `127.0.0.1` | HTTP bind host |
+| `SQUIZ_PORT` | `8083` | HTTP bind port |
+| `SQUIZ_LIB_DIR` | `/opt/squiz/lib` | Directory containing `libonnxruntime.so` and `libpdfium.so` |
+| `SQUIZ_MODELS_DIR` | `/opt/squiz/models` | Directory containing `det.onnx`, `rec.onnx`, `dict.txt`, optional `cls.onnx` |
+| `SQUIZ_MAX_FILE_BYTES` | `26214400` | Maximum accepted input size in bytes (25 MiB) |
+| `SQUIZ_MAX_PDF_PAGES` | `120` | Maximum PDF pages processed per request |
+| `SQUIZ_MAX_CONCURRENT` | `2` | Maximum concurrent conversion jobs |
+| `SQUIZ_THREADS` | host CPUs | ONNX Runtime intra-op CPU threads (also falls back to `OMP_NUM_THREADS`) |
+| `SQUIZ_DPI` | `220` | Rasterization DPI for scanned PDF pages (72 to 600) |
+| `SQUIZ_DET_LIMIT_SIDE` | `960` | Longest side limit in px for text detection (320 to 2560) |
+| `SQUIZ_USE_ANGLE_CLS` | `false` | Enable optional 180-degree textline orientation classifier (`cls.onnx`) |
+| `SQUIZ_IDLE_UNLOAD_SECS` | `600` | Idle seconds before unloading ONNX sessions from RAM (`0` disables unloading) |
+
+## 5. Systemd Daemon Setup
+
+A hardened `DynamicUser=yes` unit is included at [`deploy/squiz.service`](deploy/squiz.service):
+
+```bash
+sudo install -m 0755 target/release/squiz /usr/local/bin/squiz
+sudo squiz setup --dir /opt/squiz
+sudo install -D -m 0644 config/squiz.example.toml /etc/squiz/config.toml
+sudo install -m 0644 deploy/squiz.service /etc/systemd/system/squiz.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now squiz.service
+squiz status
+```
+
+## 6. Uninstall / Rollback
+
+```bash
+sudo systemctl disable --now squiz.service
+sudo rm -f /etc/systemd/system/squiz.service /usr/local/bin/squiz
+sudo rm -rf /etc/squiz /opt/squiz
+sudo systemctl daemon-reload
+```

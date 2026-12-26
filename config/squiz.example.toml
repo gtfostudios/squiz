@@ -1,0 +1,50 @@
+# =============================================================================
+# squiz - Configuration File (`squiz.toml`)
+# =============================================================================
+# Precedence: CLI flags > `SQUIZ_*` (or legacy `OCR_*`) env vars > this file > defaults.
+#
+# Quick start:
+#   squiz setup --dir ~/.local/share/squiz   # Download ONNX Runtime, PDFium & models
+#   squiz convert document.pdf               # One-shot CLI conversion to Markdown
+#   squiz serve --config squiz.toml          # Start local HTTP API daemon
+# =============================================================================
+
+[server]
+# Bind address for the HTTP API (`/health`, `/formats`, `/convert`, `/convert-url`).
+# Keep on loopback (`127.0.0.1` or `::1`) unless fronted by an authenticated reverse proxy.
+host = "127.0.0.1"
+port = 8083
+
+[paths]
+# Directory holding dynamically loaded `libonnxruntime.so` and `libpdfium.so`.
+# Run `squiz setup --dir /opt/squiz` (or `~/.local/share/squiz`) to populate.
+lib_dir = "/opt/squiz/lib"
+
+# Directory holding PP-OCRv4/v5 ONNX models (`det.onnx`, `rec.onnx`, `dict.txt`, optional `cls.onnx`).
+models_dir = "/opt/squiz/models"
+
+[limits]
+# Maximum accepted input size in bytes (default: 25 MiB).
+max_file_bytes = 26214400
+
+# Maximum PDF pages processed per request (default: 120).
+max_pdf_pages = 120
+
+# Maximum concurrent conversion jobs (bounds peak RAM on low-memory SBCs).
+max_concurrent = 2
+
+[ocr]
+# Intra-op CPU threads for ONNX Runtime inference (default: 4 or host CPU count).
+threads = 4
+
+# Rasterization DPI when OCRing scanned PDF pages (220 is sharp & fast; 300 for tiny print).
+dpi = 220
+
+# Maximum side length (px) for text-box detection resizing (higher = finer small text, more RAM).
+det_limit_side = 960
+
+# Enable optional 180-degree textline orientation classifier (`cls.onnx`).
+use_angle_cls = false
+
+# Automatically unload ONNX sessions from RAM after N idle seconds (0 = keep loaded forever).
+idle_unload_secs = 600

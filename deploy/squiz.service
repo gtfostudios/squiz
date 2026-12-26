@@ -1,0 +1,48 @@
+# Hardened systemd unit for `squiz` (loopback HTTP OCR & Document-to-Markdown daemon)
+# Install:
+#   sudo install -m 0755 target/release/squiz /usr/local/bin/squiz
+#   sudo squiz setup --dir /opt/squiz
+#   sudo install -D -m 0644 config/squiz.example.toml /etc/squiz/config.toml
+#   sudo install -m 0644 deploy/squiz.service /etc/systemd/system/squiz.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now squiz.service
+
+[Unit]
+Description=squiz - Local Rust OCR and Document-to-Markdown Engine
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/squiz
+ExecStart=/usr/local/bin/squiz serve --config /etc/squiz/config.toml
+Restart=on-failure
+RestartSec=3
+MemoryMax=768M
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Optional: restrict outbound `/convert-url` access away from private LAN CIDRs on your host
+# IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16
+# IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

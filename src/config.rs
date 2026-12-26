@@ -1,0 +1,340 @@
+//! Typed TOML + environment configuration for `squiz`.
+//!
+//! Precedence (highest wins):
+//! 1. CLI flags (`--host`, `--port`, `--lib-dir`, `--models-dir`)
+//! 2. `SQUIZ_*` environment variables (with `OCR_*` fallback for existing systemd drop-ins)
+//! 3. TOML config file (`--config`, `./squiz.toml`, or `/etc/squiz/config.toml`)
+//! 4. Built-in safe defaults (`127.0.0.1:8083`, `/opt/squiz/{lib,models}`)
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::ocr_engine::OcrEngineConfig;
+
+pub const DEFAULT_SYSTEM_CONFIG: &str = "/etc/squiz/config.toml";
+pub const DEFAULT_LIB_DIR: &str = "/opt/squiz/lib";
+pub const DEFAULT_MODELS_DIR: &str = "/opt/squiz/models";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileConfig {
+    pub server: ServerConfig,
+    pub paths: PathsConfig,
+    pub limits: LimitsConfig,
+    pub ocr: OcrSectionConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathsConfig {
+    pub lib_dir: String,
+    pub models_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub max_file_bytes: usize,
+    pub max_pdf_pages: usize,
+    pub max_concurrent: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrSectionConfig {
+    pub threads: usize,
+    pub dpi: u16,
+    pub det_limit_side: u32,
+    pub use_angle_cls: bool,
+    pub idle_unload_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8083,
+        }
+    }
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            lib_dir: DEFAULT_LIB_DIR.to_string(),
+            models_dir: DEFAULT_MODELS_DIR.to_string(),
+        }
+    }
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 25 * 1024 * 1024,
+            max_pdf_pages: 120,
+            max_concurrent: 2,
+        }
+    }
+}
+
+impl Default for OcrSectionConfig {
+    fn default() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self {
+            threads: cpus.max(1),
+            dpi: 220,
+            det_limit_side: 960,
+            use_angle_cls: false,
+            idle_unload_secs: 600,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub host: String,
+    pub port: u16,
+    pub max_file_bytes: usize,
+    pub max_pdf_pages: usize,
+    pub ocr_dpi: u16,
+    pub max_concurrent: usize,
+    pub idle_unload_secs: u64,
+    pub ocr_cfg: OcrEngineConfig,
+}
+
+impl AppConfig {
+    /// Load configuration from optional TOML file, then overlay `OCR_*` env vars.
+    pub fn load(
+        config_path: Option<&Path>,
+        host_override: Option<&str>,
+        port_override: Option<u16>,
+        lib_dir_override: Option<&Path>,
+        models_dir_override: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut fc = if let Some(p) = config_path {
+            let raw = std::fs::read_to_string(p)
+                .map_err(|e| format!("Failed reading config {}: {e}", p.display()))?;
+            toml::from_str::<FileConfig>(&raw)
+                .map_err(|e| format!("Invalid TOML in {}: {e}", p.display()))?
+        } else {
+            // Auto-discover ./squiz.toml or /etc/squiz/config.toml when present
+            let auto = [Path::new("squiz.toml"), Path::new(DEFAULT_SYSTEM_CONFIG)]
+                .into_iter()
+                .find(|p| p.is_file());
+            if let Some(p) = auto {
+                let raw = std::fs::read_to_string(p)
+                    .map_err(|e| format!("Failed reading config {}: {e}", p.display()))?;
+                toml::from_str::<FileConfig>(&raw)
+                    .map_err(|e| format!("Invalid TOML in {}: {e}", p.display()))?
+            } else {
+                FileConfig::default()
+            }
+        };
+
+        // Apply environment variable overrides (`SQUIZ_*`, falling back to legacy `OCR_*`)
+        if let Some(v) = env_opt2("SQUIZ_HOST", "OCR_HOST") {
+            fc.server.host = v;
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_PORT", "OCR_PORT") {
+            fc.server.port = v as u16;
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_MAX_FILE_BYTES", "OCR_MAX_FILE_BYTES") {
+            fc.limits.max_file_bytes = v;
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_MAX_PDF_PAGES", "OCR_MAX_PDF_PAGES") {
+            fc.limits.max_pdf_pages = v;
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_MAX_CONCURRENT", "OCR_MAX_CONCURRENT") {
+            fc.limits.max_concurrent = v;
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_THREADS", "OCR_THREADS")
+            .or_else(|| env_usize_opt("OMP_NUM_THREADS"))
+        {
+            fc.ocr.threads = v;
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_DPI", "OCR_DPI") {
+            fc.ocr.dpi = v as u16;
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_DET_LIMIT_SIDE", "OCR_DET_LIMIT_SIDE") {
+            fc.ocr.det_limit_side = v as u32;
+        }
+        if let Some(v) = env_opt2("SQUIZ_USE_ANGLE_CLS", "OCR_USE_ANGLE_CLS") {
+            fc.ocr.use_angle_cls = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Some(v) = env_usize_opt2("SQUIZ_IDLE_UNLOAD_SECS", "OCR_IDLE_UNLOAD_SECS") {
+            fc.ocr.idle_unload_secs = v as u64;
+        }
+        if let Some(v) = env_opt2("SQUIZ_LIB_DIR", "OCR_LIB_DIR") {
+            fc.paths.lib_dir = v;
+        }
+        if let Some(v) = env_opt2("SQUIZ_MODELS_DIR", "OCR_MODELS_DIR") {
+            fc.paths.models_dir = v;
+        }
+
+        // Apply explicit CLI overrides
+        if let Some(h) = host_override {
+            fc.server.host = h.to_string();
+        }
+        if let Some(p) = port_override {
+            fc.server.port = p;
+        }
+        let mut lib_dir = lib_dir_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&fc.paths.lib_dir));
+        let mut models_dir = models_dir_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&fc.paths.models_dir));
+
+        // Helpful fallback: if default /opt/squiz does not exist, check ~/.local/share/squiz
+        if lib_dir_override.is_none()
+            && env_opt2("SQUIZ_LIB_DIR", "OCR_LIB_DIR").is_none()
+            && !lib_dir.exists()
+            && fc.paths.lib_dir == DEFAULT_LIB_DIR
+        {
+            if let Some(home) = user_share_dir() {
+                let candidate = home.join("lib");
+                if candidate.exists() {
+                    lib_dir = candidate;
+                }
+            }
+        }
+        if models_dir_override.is_none()
+            && env_opt2("SQUIZ_MODELS_DIR", "OCR_MODELS_DIR").is_none()
+            && !models_dir.exists()
+            && fc.paths.models_dir == DEFAULT_MODELS_DIR
+        {
+            if let Some(home) = user_share_dir() {
+                let candidate = home.join("models");
+                if candidate.exists() {
+                    models_dir = candidate;
+                }
+            }
+        }
+
+        Ok(Self {
+            host: fc.server.host,
+            port: fc.server.port,
+            max_file_bytes: fc.limits.max_file_bytes.max(1024),
+            max_pdf_pages: fc.limits.max_pdf_pages.max(1),
+            ocr_dpi: fc.ocr.dpi.clamp(72, 600),
+            max_concurrent: fc.limits.max_concurrent.max(1),
+            idle_unload_secs: fc.ocr.idle_unload_secs,
+            ocr_cfg: OcrEngineConfig {
+                lib_dir,
+                models_dir,
+                threads: fc.ocr.threads.max(1),
+                det_limit_side: fc.ocr.det_limit_side.clamp(320, 2560),
+                use_angle_cls: fc.ocr.use_angle_cls,
+                idle_unload_secs: fc.ocr.idle_unload_secs,
+            },
+        })
+    }
+}
+
+pub fn user_share_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|base| base.join("squiz"))
+}
+
+/// Render a thoroughly commented `squiz.toml` configuration file.
+pub fn render_commented_toml() -> String {
+    r#"# =============================================================================
+# squiz - Configuration File (`squiz.toml`)
+# =============================================================================
+# Precedence: CLI flags > `SQUIZ_*` (or legacy `OCR_*`) env vars > this file > defaults.
+#
+# Quick start:
+#   squiz setup --dir ~/.local/share/squiz   # Download ONNX Runtime, PDFium & models
+#   squiz convert document.pdf               # One-shot CLI conversion to Markdown
+#   squiz serve --config squiz.toml          # Start local HTTP API daemon
+# =============================================================================
+
+[server]
+# Bind address for the HTTP API (`/health`, `/formats`, `/convert`, `/convert-url`).
+# Keep on loopback (`127.0.0.1` or `::1`) unless fronted by an authenticated reverse proxy.
+host = "127.0.0.1"
+port = 8083
+
+[paths]
+# Directory holding dynamically loaded `libonnxruntime.so` and `libpdfium.so`.
+# Run `squiz setup --dir /opt/squiz` (or `~/.local/share/squiz`) to populate.
+lib_dir = "/opt/squiz/lib"
+
+# Directory holding PP-OCRv4/v5 ONNX models (`det.onnx`, `rec.onnx`, `dict.txt`, optional `cls.onnx`).
+models_dir = "/opt/squiz/models"
+
+[limits]
+# Maximum accepted input size in bytes (default: 25 MiB).
+max_file_bytes = 26214400
+
+# Maximum PDF pages processed per request (default: 120).
+max_pdf_pages = 120
+
+# Maximum concurrent conversion jobs (bounds peak RAM on low-memory SBCs).
+max_concurrent = 2
+
+[ocr]
+# Intra-op CPU threads for ONNX Runtime inference (default: 4 or host CPU count).
+threads = 4
+
+# Rasterization DPI when OCRing scanned PDF pages (220 is sharp & fast; 300 for tiny print).
+dpi = 220
+
+# Maximum side length (px) for text-box detection resizing (higher = finer small text, more RAM).
+det_limit_side = 960
+
+# Enable optional 180-degree textline orientation classifier (`cls.onnx`).
+use_angle_cls = false
+
+# Automatically unload ONNX sessions from RAM after N idle seconds (0 = keep loaded forever).
+idle_unload_secs = 600
+"#
+    .to_string()
+}
+
+fn env_opt(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_opt2(primary: &str, fallback: &str) -> Option<String> {
+    env_opt(primary).or_else(|| env_opt(fallback))
+}
+
+fn env_usize_opt(key: &str) -> Option<usize> {
+    env_opt(key).and_then(|s| s.parse::<usize>().ok())
+}
+
+fn env_usize_opt2(primary: &str, fallback: &str) -> Option<usize> {
+    env_usize_opt(primary).or_else(|| env_usize_opt(fallback))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commented_example_toml_parses_cleanly() {
+        let raw = render_commented_toml();
+        let parsed: FileConfig = toml::from_str(&raw).expect("example TOML must parse");
+        assert_eq!(parsed.server.host, "127.0.0.1");
+        assert_eq!(parsed.server.port, 8083);
+        assert_eq!(parsed.paths.lib_dir, DEFAULT_LIB_DIR);
+        assert_eq!(parsed.paths.models_dir, DEFAULT_MODELS_DIR);
+        assert_eq!(parsed.limits.max_pdf_pages, 120);
+        assert_eq!(parsed.ocr.dpi, 220);
+    }
+}

@@ -1,0 +1,23 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Local user-specific configs and private test documents (never commit)
+local/
+local-tests/
+*.local.toml
+*.local.json
+
+# Downloaded runtime shared libraries and ONNX model weights (install via `squiz setup`)
+/lib/
+/models/
+*.onnx
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*~
