@@ -7,7 +7,8 @@ pub const IMAGE_EXTS: &[&str] = &[
     ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp",
 ];
 pub const OFFICE_EXTS: &[&str] = &[
-    ".csv", ".docx", ".epub", ".ods", ".pptx", ".rtf", ".tsv", ".xls", ".xlsx",
+    ".csv", ".docx", ".eml", ".epub", ".odp", ".ods", ".odt", ".pptx", ".rtf", ".tsv", ".xls",
+    ".xlsx", ".zip",
 ];
 pub const HTML_EXTS: &[&str] = &[".htm", ".html", ".xhtml"];
 pub const TEXT_EXTS: &[&str] = &[
@@ -113,6 +114,9 @@ pub fn detect_extension(filename: &str, content_type: Option<&str>, raw: &[u8]) 
     }
     if raw.len() >= 5 && &raw[..5] == b"{\\rtf" {
         return ".rtf".to_string();
+    }
+    if raw.len() >= 4 && &raw[..4] == b"PK\x03\x04" {
+        return ".zip".to_string();
     }
 
     if let Some(ct_raw) = content_type {

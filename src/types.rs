@@ -24,6 +24,16 @@ impl ConvertMode {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct OcrBoxOut {
+    pub text: String,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PageResult {
     pub page: usize,
     pub method: String,
@@ -31,6 +41,8 @@ pub struct PageResult {
     pub words: usize,
     pub confidence: Option<f64>,
     pub markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boxes: Option<Vec<OcrBoxOut>>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +89,10 @@ pub struct ConvertMetadata {
     pub avg_confidence: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

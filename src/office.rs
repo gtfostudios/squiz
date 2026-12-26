@@ -1,5 +1,5 @@
-//! Pure-Rust Office & Structured Document Converters (DOCX, XLSX/XLS/ODS, PPTX, EPUB, CSV/TSV, RTF).
-//! Replaces Python MarkItDown + pandas + openpyxl + mammoth + python-pptx with zero-copy Rust parsers.
+//! Pure-Rust Office, Email, E-book & Archive Converters
+//! (DOCX, ODT, ODP, XLSX/XLS/ODS, PPTX, EPUB, EML, CSV/TSV, RTF, ZIP).
 
 use std::io::Cursor;
 
@@ -15,9 +15,13 @@ use crate::types::{ConversionResult, OcrError, PageResult};
 pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<ConversionResult, OcrError> {
     let md = match ext {
         ".docx" => parse_docx(raw)?,
+        ".odt" => parse_odt(raw)?,
+        ".odp" => parse_odp(raw)?,
         ".xlsx" | ".xls" | ".ods" => parse_spreadsheet(raw)?,
         ".pptx" => parse_pptx(raw)?,
         ".epub" => parse_epub(raw)?,
+        ".eml" => parse_eml(raw),
+        ".zip" => parse_zip_archive(raw)?,
         ".csv" => parse_delimited(raw, b',')?,
         ".tsv" => parse_delimited(raw, b'\t')?,
         ".rtf" => parse_rtf(raw),
@@ -40,6 +44,7 @@ pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<ConversionResult, O
             words,
             confidence: None,
             markdown: md,
+            boxes: None,
         }],
         total_pages: 1,
         processed_pages: 1,
@@ -478,4 +483,262 @@ pub fn render_markdown_table(rows: &[Vec<String>]) -> String {
 
 fn local_name(raw: &[u8]) -> &[u8] {
     raw.rsplit(|&b| b == b':').next().unwrap_or(raw)
+}
+
+/// Pure-Rust OpenDocument Text (`.odt`) parser via `sqwsh` bounded ZIP + `quick-xml`.
+fn parse_odt(raw: &[u8]) -> Result<String, OcrError> {
+    let xml_bytes = read_zip_entry_bounded(raw, "content.xml", ZipMemLimits::default())
+        .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe ODT archive: {e}")))?;
+
+    let mut reader = XmlReader::from_reader(xml_bytes.as_slice());
+    reader.config_mut().trim_text(false);
+    let mut blocks: Vec<String> = Vec::new();
+    let mut buf = Vec::new();
+    let mut cur = String::new();
+    let mut in_block = false;
+    let mut heading_level: usize = 0;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let qn = e.name();
+                let name = local_name(qn.as_ref());
+                if name == b"h" {
+                    in_block = true;
+                    cur.clear();
+                    heading_level = 1;
+                    for attr in e.attributes().flatten() {
+                        if local_name(attr.key.as_ref()) == b"outline-level" {
+                            if let Ok(v) = attr.unescape_value() {
+                                heading_level = v.parse::<usize>().unwrap_or(1).clamp(1, 6);
+                            }
+                        }
+                    }
+                } else if name == b"p" {
+                    in_block = true;
+                    cur.clear();
+                    heading_level = 0;
+                }
+            }
+            Ok(Event::Text(e)) if in_block => {
+                if let Ok(t) = e.unescape() {
+                    cur.push_str(&t);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let qn = e.name();
+                let name = local_name(qn.as_ref());
+                if (name == b"h" || name == b"p") && in_block {
+                    in_block = false;
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        if heading_level > 0 {
+                            blocks.push(format!("{} {t}", "#".repeat(heading_level)));
+                        } else {
+                            blocks.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(OcrError::bad_request(format!("Malformed ODT XML: {e}"))),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(blocks.join("\n\n"))
+}
+
+/// Pure-Rust OpenDocument Presentation (`.odp`) parser via `sqwsh` bounded ZIP + `quick-xml`.
+fn parse_odp(raw: &[u8]) -> Result<String, OcrError> {
+    let xml_bytes = read_zip_entry_bounded(raw, "content.xml", ZipMemLimits::default())
+        .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe ODP archive: {e}")))?;
+
+    let mut reader = XmlReader::from_reader(xml_bytes.as_slice());
+    reader.config_mut().trim_text(false);
+    let mut slides: Vec<String> = Vec::new();
+    let mut slide_lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_page = false;
+    let mut in_p = false;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                b"page" => {
+                    in_page = true;
+                    slide_lines.clear();
+                }
+                b"p" if in_page => {
+                    in_p = true;
+                    cur.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_p => {
+                if let Ok(t) = e.unescape() {
+                    cur.push_str(&t);
+                }
+            }
+            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                b"p" if in_p => {
+                    in_p = false;
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        slide_lines.push(t.to_string());
+                    }
+                }
+                b"page" if in_page => {
+                    in_page = false;
+                    if !slide_lines.is_empty() {
+                        let num = slides.len() + 1;
+                        let mut lines = vec![format!("<!-- Slide {num} -->")];
+                        for (idx, line) in slide_lines.iter().enumerate() {
+                            if idx == 0 {
+                                lines.push(format!("# {line}"));
+                            } else {
+                                lines.push(format!("- {line}"));
+                            }
+                        }
+                        slides.push(lines.join("\n"));
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(OcrError::bad_request(format!("Malformed ODP XML: {e}"))),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(slides.join("\n\n---\n\n"))
+}
+
+/// Lightweight RFC 5322 `.eml` email-to-Markdown parser (headers + plain/HTML body).
+fn parse_eml(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let normalized = text.replace("\r\n", "\n");
+    let (header_block, body_raw) = normalized
+        .split_once("\n\n")
+        .unwrap_or((normalized.as_str(), ""));
+
+    let mut subject = String::new();
+    let mut from = String::new();
+    let mut to = String::new();
+    let mut date = String::new();
+    let mut content_type = String::new();
+
+    for line in header_block.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match kl.as_str() {
+                "subject" => subject = val.to_string(),
+                "from" => from = val.to_string(),
+                "to" => to = val.to_string(),
+                "date" => date = val.to_string(),
+                "content-type" => content_type = val.to_ascii_lowercase(),
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if !subject.is_empty() {
+        out.push(format!("# {subject}"));
+    }
+    let mut meta = Vec::new();
+    if !from.is_empty() {
+        meta.push(format!("- **From:** {from}"));
+    }
+    if !to.is_empty() {
+        meta.push(format!("- **To:** {to}"));
+    }
+    if !date.is_empty() {
+        meta.push(format!("- **Date:** {date}"));
+    }
+    if !meta.is_empty() {
+        out.push(meta.join("\n"));
+    }
+
+    let body = if content_type.contains("text/html") {
+        convert_html_bytes(body_raw.as_bytes(), None).0
+    } else {
+        body_raw.trim().to_string()
+    };
+    if !body.is_empty() {
+        out.push(body);
+    }
+    out.join("\n\n")
+}
+
+/// Bomb-capped `.zip` archive converter: extracts supported document entries and joins as Markdown.
+fn parse_zip_archive(raw: &[u8]) -> Result<String, OcrError> {
+    let mut entries = read_zip_matching_bounded(
+        raw,
+        |name| {
+            let lower = name.to_ascii_lowercase();
+            !name.ends_with('/')
+                && !lower.starts_with("__macosx/")
+                && (lower.ends_with(".md")
+                    || lower.ends_with(".txt")
+                    || lower.ends_with(".csv")
+                    || lower.ends_with(".tsv")
+                    || lower.ends_with(".html")
+                    || lower.ends_with(".htm")
+                    || lower.ends_with(".json")
+                    || lower.ends_with(".docx")
+                    || lower.ends_with(".odt")
+                    || lower.ends_with(".pptx")
+                    || lower.ends_with(".xlsx")
+                    || lower.ends_with(".eml"))
+        },
+        ZipMemLimits::default(),
+    )
+    .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe ZIP archive: {e}")))?;
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sections = Vec::new();
+    for (name, bytes) in entries.into_iter().take(64) {
+        let lower = name.to_ascii_lowercase();
+        let body = if lower.ends_with(".html") || lower.ends_with(".htm") {
+            convert_html_bytes(&bytes, None).0
+        } else if lower.ends_with(".docx") {
+            parse_docx(&bytes).unwrap_or_default()
+        } else if lower.ends_with(".odt") {
+            parse_odt(&bytes).unwrap_or_default()
+        } else if lower.ends_with(".pptx") {
+            parse_pptx(&bytes).unwrap_or_default()
+        } else if lower.ends_with(".xlsx") {
+            parse_spreadsheet(&bytes).unwrap_or_default()
+        } else if lower.ends_with(".csv") {
+            parse_delimited(&bytes, b',').unwrap_or_default()
+        } else if lower.ends_with(".tsv") {
+            parse_delimited(&bytes, b'\t').unwrap_or_default()
+        } else if lower.ends_with(".eml") {
+            parse_eml(&bytes)
+        } else {
+            String::from_utf8_lossy(&bytes).trim().to_string()
+        };
+        let cleaned = clean_markdown(&body);
+        if !cleaned.is_empty() {
+            sections.push(format!("## {name}\n\n{cleaned}"));
+        }
+    }
+    Ok(sections.join("\n\n---\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_eml_headers_and_body() {
+        let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Weekly Sync\r\nDate: Fri, 26 Dec 2026 08:00:00 +0000\r\n\r\nHello team,\r\nAll benchmarks passed.";
+        let md = parse_eml(raw);
+        assert!(md.contains("# Weekly Sync"));
+        assert!(md.contains("alice@example.com"));
+        assert!(md.contains("All benchmarks passed."));
+    }
 }

@@ -1,6 +1,9 @@
-//! Local English PP-OCRv4 (det) + Mobile Cls + PP-OCRv5 (English rec) ONNX inference engine.
-//! Uses `ort` (`load-dynamic`) with zero-copy RGB->NCHW tensor prep, SIMD resizing (`fast_image_resize`),
-//! aspect-ratio-sorted batch recognition, and automatic idle session unloading to save RAM.
+//! Local PP-OCRv4/v5/v6 ONNX inference engine with pure-Rust rotated-box perspective warping.
+//!
+//! Uses `ort` (`load-dynamic`) with `chunks_exact(3)` autovectorizable RGB->NCHW tensor prep,
+//! SIMD resizing (`fast_image_resize`), rotating-calipers `minAreaRect` + 4-point homography
+//! warp for tilted/skewed scans (zero OpenCV), aspect-ratio-sorted batch recognition,
+//! whitespace-gutter reading-order reconstruction, and automatic idle session unloading.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -17,14 +20,14 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
 
+use crate::layout::{segment_reading_order, LayoutBox};
 use crate::pages::{clean_markdown, round2, word_count};
-use crate::types::{ConversionResult, OcrError, PageResult};
+use crate::types::{ConversionResult, OcrBoxOut, OcrError, PageResult};
 
 const MAX_IMAGE_SIDE: u32 = 3200;
 const DET_THRESH: f32 = 0.3;
 const DET_BOX_THRESH: f32 = 0.5;
-const DET_UNCLIP_X: f32 = 1.6;
-const DET_UNCLIP_Y: f32 = 1.5;
+const DET_UNCLIP_RATIO: f32 = 1.6;
 const DET_MAX_CANDIDATES: usize = 1000;
 const REC_IMG_H: u32 = 48;
 const REC_MAX_W: u32 = 3200;
@@ -57,8 +60,10 @@ pub struct OcrEngine {
     last_used_epoch: AtomicU64,
 }
 
+/// Oriented 4-point quadrilateral in `[tl, tr, br, bl]` order (original image coordinates).
 #[derive(Debug, Clone)]
-struct TextBox {
+struct OrientedQuad {
+    pts: [(f32, f32); 4],
     x1: f32,
     y1: f32,
     x2: f32,
@@ -68,8 +73,10 @@ struct TextBox {
 #[derive(Debug, Clone)]
 struct RecognizedBox {
     text: String,
-    x: f32,
-    y: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
     y_mid: f32,
     h: f32,
     conf: f32,
@@ -114,7 +121,13 @@ impl OcrEngine {
         false
     }
 
-    pub fn convert_image_bytes(&self, raw: &[u8], ext: &str) -> Result<ConversionResult, OcrError> {
+    pub fn convert_image_bytes(
+        &self,
+        raw: &[u8],
+        ext: &str,
+        single_column: bool,
+        include_boxes: bool,
+    ) -> Result<ConversionResult, OcrError> {
         let frames = decode_image_frames(raw, ext)?;
         let total_frames = frames.len().max(1);
         let max_frames = frames.len().min(30);
@@ -123,7 +136,7 @@ impl OcrEngine {
         let mut confs = Vec::new();
 
         for (i, rgb) in frames.into_iter().take(max_frames).enumerate() {
-            let (md, conf) = self.ocr_rgb_image(&rgb)?;
+            let (md, conf, boxes) = self.ocr_rgb_image(&rgb, single_column)?;
             let md = clean_markdown(&md);
             if let Some(c) = conf {
                 confs.push(c);
@@ -137,6 +150,7 @@ impl OcrEngine {
                 words,
                 confidence: conf,
                 markdown: md,
+                boxes: if include_boxes { Some(boxes) } else { None },
             });
         }
 
@@ -168,8 +182,12 @@ impl OcrEngine {
         })
     }
 
-    /// Run PP-OCRv4 detection + optional angle cls + PP-OCRv5 English recognition on an RGB image.
-    pub fn ocr_rgb_image(&self, input_rgb: &RgbImage) -> Result<(String, Option<f64>), OcrError> {
+    /// Run PP-OCR detection + 4-point perspective crop + optional angle cls + recognition on an RGB image.
+    pub fn ocr_rgb_image(
+        &self,
+        input_rgb: &RgbImage,
+        single_column: bool,
+    ) -> Result<(String, Option<f64>, Vec<OcrBoxOut>), OcrError> {
         // 1. Guard oversized images against RAM spikes using SIMD-accelerated Lanczos3 resize
         let owned_scaled;
         let img = if input_rgb.width().max(input_rgb.height()) > MAX_IMAGE_SIDE {
@@ -196,31 +214,23 @@ impl OcrEngine {
             .as_mut()
             .ok_or_else(|| OcrError::internal("OCR models unavailable"))?;
 
-        // 3. Detect text regions with PP-OCRv4 DBNet
-        let boxes = run_detection(&mut models.det, img, self.cfg.det_limit_side)?;
-        if boxes.is_empty() {
+        // 3. Detect oriented 4-point text regions with PP-OCRv4 DBNet
+        let quads = run_detection(&mut models.det, img, self.cfg.det_limit_side)?;
+        if quads.is_empty() {
             self.last_used_epoch.store(unix_now(), Ordering::Relaxed);
-            return Ok((String::new(), None));
+            return Ok((String::new(), None, Vec::new()));
         }
 
-        // 4. Crop regions directly from full-res RGB image (no PNG round-trip)
-        let mut crops: Vec<(usize, RgbImage)> = Vec::with_capacity(boxes.len());
-        for (idx, b) in boxes.iter().enumerate() {
-            let x1 = (b.x1.floor() as i32 - 2).clamp(0, img.width() as i32 - 1) as u32;
-            let y1 = (b.y1.floor() as i32 - 2).clamp(0, img.height() as i32 - 1) as u32;
-            let x2 = (b.x2.ceil() as i32 + 2).clamp(1, img.width() as i32) as u32;
-            let y2 = (b.y2.ceil() as i32 + 2).clamp(1, img.height() as i32) as u32;
-            if x2 <= x1 + 1 || y2 <= y1 + 1 {
-                continue;
+        // 4. Rectify each tilted quad via pure-Rust 4-point perspective warp (or fast axis-aligned crop)
+        let mut crops: Vec<(usize, RgbImage)> = Vec::with_capacity(quads.len());
+        for (idx, q) in quads.iter().enumerate() {
+            if let Some(mut crop) = extract_quad_crop(img, q) {
+                // Rotate tall vertical text strips 90 deg CCW for horizontal recognition
+                if crop.height() as f32 >= crop.width() as f32 * 1.5 {
+                    crop = image::imageops::rotate270(&crop);
+                }
+                crops.push((idx, crop));
             }
-            let cw = x2 - x1;
-            let ch = y2 - y1;
-            let mut crop = image::imageops::crop_imm(img, x1, y1, cw, ch).to_image();
-            // Rotate tall vertical text strips 90 deg CCW for horizontal recognition
-            if ch as f32 >= cw as f32 * 1.5 {
-                crop = image::imageops::rotate270(&crop);
-            }
-            crops.push((idx, crop));
         }
 
         // 5. Optional 180-degree orientation classifier
@@ -228,32 +238,44 @@ impl OcrEngine {
             run_angle_cls(cls_sess, &mut crops)?;
         }
 
-        // 6. Aspect-ratio-sorted mini-batch English PP-OCRv5 recognition
+        // 6. Aspect-ratio-sorted mini-batch PP-OCRv5/v6 recognition
         let rec_results = run_recognition(&mut models.rec, &models.vocab, &crops)?;
         self.last_used_epoch.store(unix_now(), Ordering::Relaxed);
 
         let mut recognized = Vec::with_capacity(rec_results.len());
+        let mut out_boxes = Vec::with_capacity(rec_results.len());
         for (orig_idx, text, conf) in rec_results {
             if text.is_empty() || conf < REC_MIN_SCORE {
                 continue;
             }
-            let b = &boxes[orig_idx];
+            let q = &quads[orig_idx];
+            out_boxes.push(OcrBoxOut {
+                text: text.clone(),
+                x1: q.x1,
+                y1: q.y1,
+                x2: q.x2,
+                y2: q.y2,
+                confidence: (conf * 1000.0).round() / 1000.0,
+            });
             recognized.push(RecognizedBox {
                 text,
-                x: b.x1,
-                y: b.y1,
-                y_mid: (b.y1 + b.y2) * 0.5,
-                h: (b.y2 - b.y1).max(1.0),
+                x1: q.x1,
+                y1: q.y1,
+                x2: q.x2,
+                y2: q.y2,
+                y_mid: (q.y1 + q.y2) * 0.5,
+                h: (q.y2 - q.y1).max(1.0),
                 conf,
             });
         }
 
         if recognized.is_empty() {
-            return Ok((String::new(), None));
+            return Ok((String::new(), None, Vec::new()));
         }
 
-        // 7. Reconstruct reading-order lines & paragraphs
-        Ok(reconstruct_markdown(recognized))
+        // 7. Reconstruct reading-order lines & paragraphs (multi-column aware)
+        let (md, avg_conf) = reconstruct_markdown(recognized, single_column);
+        Ok((md, avg_conf, out_boxes))
     }
 
     fn load_models(&self) -> Result<LoadedModels, OcrError> {
@@ -283,9 +305,25 @@ impl OcrEngine {
             None
         };
 
-        let dict_raw = std::fs::read_to_string(&dict_path).map_err(|e| {
-            OcrError::internal(format!("Failed reading {}: {e}", dict_path.display()))
-        })?;
+        // Load dictionary from dict.txt, or fall back to ONNX embedded `character` metadata (PP-OCRv5/v6)
+        let dict_raw = if dict_path.exists() {
+            std::fs::read_to_string(&dict_path).map_err(|e| {
+                OcrError::internal(format!("Failed reading {}: {e}", dict_path.display()))
+            })?
+        } else if let Ok(meta) = rec.metadata() {
+            meta.custom("character").ok_or_else(|| {
+                OcrError::internal(format!(
+                    "Neither {} nor embedded ONNX `character` metadata found",
+                    dict_path.display()
+                ))
+            })?
+        } else {
+            return Err(OcrError::internal(format!(
+                "Missing dictionary file {}",
+                dict_path.display()
+            )));
+        };
+
         let mut vocab = Vec::with_capacity(450);
         // Index 0 = CTC blank, 1..=N = dict lines, N+1 = space (`use_space_char=True`)
         vocab.push(String::new());
@@ -354,7 +392,7 @@ fn decode_image_frames(raw: &[u8], ext: &str) -> Result<Vec<RgbImage>, OcrError>
         }
     }
 
-    // Apply EXIF orientation before converting to RGB8 (matches Pillow ImageOps.exif_transpose)
+    // Apply EXIF orientation before converting to RGB8
     let reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|e| OcrError::bad_request(format!("Invalid image stream: {e}")))?;
@@ -399,7 +437,7 @@ fn run_detection(
     det: &mut Session,
     img: &RgbImage,
     limit_side: u32,
-) -> Result<Vec<TextBox>, OcrError> {
+) -> Result<Vec<OrientedQuad>, OcrError> {
     // 1. Scale down longest side to `limit_side` (multiple of 32) so DBNet stays fast and low-RAM
     let orig_w = img.width();
     let orig_h = img.height();
@@ -414,20 +452,18 @@ fn run_detection(
 
     let resized = resize_rgb(img, det_w, det_h, fr::FilterType::Bilinear)?;
 
-    // 2. Pack NCHW f32 tensor (ImageNet mean/std in BGR order, matching PaddleOCR DBNet)
+    // 2. Pack NCHW f32 tensor (ImageNet mean/std in BGR order) using autovectorizable chunks_exact(3)
     let hw = (det_w as usize) * (det_h as usize);
     let mut tensor_data = vec![0.0f32; 3 * hw];
-    let raw = resized.as_raw();
+    let (ch_b, rest) = tensor_data.split_at_mut(hw);
+    let (ch_g, ch_r) = rest.split_at_mut(hw);
+    const INV255: f32 = 1.0 / 255.0;
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-    const STD: [f32; 3] = [0.229, 0.224, 0.225];
-    for i in 0..hw {
-        let r = raw[i * 3] as f32 / 255.0;
-        let g = raw[i * 3 + 1] as f32 / 255.0;
-        let b = raw[i * 3 + 2] as f32 / 255.0;
-        // BGR channel order
-        tensor_data[i] = (b - MEAN[0]) / STD[0];
-        tensor_data[hw + i] = (g - MEAN[1]) / STD[1];
-        tensor_data[2 * hw + i] = (r - MEAN[2]) / STD[2];
+    const INV_STD: [f32; 3] = [1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225];
+    for (i, px) in resized.as_raw().chunks_exact(3).enumerate() {
+        ch_b[i] = (px[2] as f32 * INV255 - MEAN[0]) * INV_STD[0];
+        ch_g[i] = (px[1] as f32 * INV255 - MEAN[1]) * INV_STD[1];
+        ch_r[i] = (px[0] as f32 * INV255 - MEAN[2]) * INV_STD[2];
     }
 
     let input_tensor =
@@ -444,18 +480,28 @@ fn run_detection(
     let out_h = shape[2] as usize;
     let out_w = shape[3] as usize;
 
-    // 3. Extract connected components above DET_THRESH and unclip bounding boxes back to original coords
-    let boxes = extract_dbnet_boxes(prob_map, out_w, out_h, orig_w as f32, orig_h as f32);
-    Ok(boxes)
+    // 3. Extract oriented 4-point quads via connected components + rotating-calipers minAreaRect
+    Ok(extract_dbnet_quads(
+        prob_map,
+        out_w,
+        out_h,
+        orig_w as f32,
+        orig_h as f32,
+    ))
 }
 
-fn extract_dbnet_boxes(prob: &[f32], w: usize, h: usize, orig_w: f32, orig_h: f32) -> Vec<TextBox> {
+fn extract_dbnet_quads(
+    prob: &[f32],
+    w: usize,
+    h: usize,
+    orig_w: f32,
+    orig_h: f32,
+) -> Vec<OrientedQuad> {
     let n = w * h;
     if prob.len() < n || w == 0 || h == 0 {
         return Vec::new();
     }
 
-    // Threshold without vertical dilation so tightly spaced paragraph lines never merge into 2-line blobs
     let mut mask = vec![0u8; n];
     for i in 0..n {
         if prob[i] > DET_THRESH {
@@ -465,7 +511,8 @@ fn extract_dbnet_boxes(prob: &[f32], w: usize, h: usize, orig_w: f32, orig_h: f3
 
     let mut visited = vec![0u8; n];
     let mut queue: Vec<usize> = Vec::with_capacity(512);
-    let mut boxes: Vec<TextBox> = Vec::new();
+    let mut boundary: Vec<(f32, f32)> = Vec::with_capacity(256);
+    let mut quads: Vec<OrientedQuad> = Vec::new();
 
     let scale_x = orig_w / w as f32;
     let scale_y = orig_h / h as f32;
@@ -476,12 +523,14 @@ fn extract_dbnet_boxes(prob: &[f32], w: usize, h: usize, orig_w: f32, orig_h: f3
         }
         visited[start] = 1;
         queue.clear();
+        boundary.clear();
         queue.push(start);
 
         let mut min_x = w;
         let mut max_x = 0usize;
         let mut min_y = h;
         let mut max_y = 0usize;
+        let mut score_sum = 0.0f32;
         let mut head = 0usize;
 
         while head < queue.len() {
@@ -489,6 +538,7 @@ fn extract_dbnet_boxes(prob: &[f32], w: usize, h: usize, orig_w: f32, orig_h: f3
             head += 1;
             let y = idx / w;
             let x = idx % w;
+            score_sum += prob[idx];
 
             if x < min_x {
                 min_x = x;
@@ -503,82 +553,359 @@ fn extract_dbnet_boxes(prob: &[f32], w: usize, h: usize, orig_w: f32, orig_h: f3
                 max_y = y;
             }
 
-            // 4-connected neighbors
+            let mut is_border = x == 0 || x + 1 == w || y == 0 || y + 1 == h;
             if x > 0 {
                 let nb = idx - 1;
-                if mask[nb] != 0 && visited[nb] == 0 {
+                if mask[nb] == 0 {
+                    is_border = true;
+                } else if visited[nb] == 0 {
                     visited[nb] = 1;
                     queue.push(nb);
                 }
             }
             if x + 1 < w {
                 let nb = idx + 1;
-                if mask[nb] != 0 && visited[nb] == 0 {
+                if mask[nb] == 0 {
+                    is_border = true;
+                } else if visited[nb] == 0 {
                     visited[nb] = 1;
                     queue.push(nb);
                 }
             }
             if y > 0 {
                 let nb = idx - w;
-                if mask[nb] != 0 && visited[nb] == 0 {
+                if mask[nb] == 0 {
+                    is_border = true;
+                } else if visited[nb] == 0 {
                     visited[nb] = 1;
                     queue.push(nb);
                 }
             }
             if y + 1 < h {
                 let nb = idx + w;
-                if mask[nb] != 0 && visited[nb] == 0 {
+                if mask[nb] == 0 {
+                    is_border = true;
+                } else if visited[nb] == 0 {
                     visited[nb] = 1;
                     queue.push(nb);
                 }
+            }
+
+            if is_border {
+                boundary.push((x as f32 + 0.5, y as f32 + 0.5));
             }
         }
 
         let bw = (max_x - min_x + 1) as f32;
         let bh = (max_y - min_y + 1) as f32;
-        if bw < 3.0 || bh < 3.0 {
+        if bw < 3.0 || bh < 3.0 || queue.len() < 9 {
             continue;
         }
 
-        // Fast box confidence score: mean probability inside the bounding box
-        let mut score_sum = 0.0f32;
-        let mut score_cnt = 0u32;
-        for yy in min_y..=max_y {
-            let row = yy * w;
-            for xx in min_x..=max_x {
-                score_sum += prob[row + xx];
-                score_cnt += 1;
-            }
-        }
-        let box_score = if score_cnt > 0 {
-            score_sum / score_cnt as f32
-        } else {
-            0.0
-        };
+        // Component mean probability score (tighter than full AABB mean for tilted lines!)
+        let box_score = score_sum / queue.len() as f32;
         if box_score < DET_BOX_THRESH {
             continue;
         }
 
-        // DBNet unclip expansion: d = area * unclip_ratio / perimeter (slightly tighter vertically)
-        let area = bw * bh;
-        let perim = 2.0 * (bw + bh);
-        let dx = (area * DET_UNCLIP_X) / perim;
-        let dy = (area * DET_UNCLIP_Y) / perim;
+        // Fit minimum-area oriented rectangle via convex hull + rotating calipers, then unclip
+        let rect = min_area_rect(&boundary);
+        let unclipped = unclip_oriented_rect(rect, DET_UNCLIP_RATIO);
+        let ordered = order_quad_points(unclipped);
 
-        let x1 = ((min_x as f32 - dx).max(0.0)) * scale_x;
-        let y1 = ((min_y as f32 - dy).max(0.0)) * scale_y;
-        let x2 = ((max_x as f32 + 1.0 + dx).min(w as f32)) * scale_x;
-        let y2 = ((max_y as f32 + 1.0 + dy).min(h as f32)) * scale_y;
+        let mut pts = [(0.0f32, 0.0f32); 4];
+        let mut qx1 = f32::INFINITY;
+        let mut qy1 = f32::INFINITY;
+        let mut qx2 = f32::NEG_INFINITY;
+        let mut qy2 = f32::NEG_INFINITY;
+        for (i, (px, py)) in ordered.into_iter().enumerate() {
+            let sx = (px * scale_x).clamp(0.0, orig_w - 1.0);
+            let sy = (py * scale_y).clamp(0.0, orig_h - 1.0);
+            pts[i] = (sx, sy);
+            qx1 = qx1.min(sx);
+            qy1 = qy1.min(sy);
+            qx2 = qx2.max(sx);
+            qy2 = qy2.max(sy);
+        }
 
-        if (x2 - x1) >= 4.0 && (y2 - y1) >= 4.0 {
-            boxes.push(TextBox { x1, y1, x2, y2 });
-            if boxes.len() >= DET_MAX_CANDIDATES {
+        let edge_w = dist(pts[0], pts[1]).max(dist(pts[2], pts[3]));
+        let edge_h = dist(pts[0], pts[3]).max(dist(pts[1], pts[2]));
+        if edge_w >= 4.0 && edge_h >= 4.0 {
+            quads.push(OrientedQuad {
+                pts,
+                x1: qx1,
+                y1: qy1,
+                x2: qx2,
+                y2: qy2,
+            });
+            if quads.len() >= DET_MAX_CANDIDATES {
                 break;
             }
         }
     }
 
-    boxes
+    quads
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OrientedRect {
+    cx: f32,
+    cy: f32,
+    ux: f32,
+    uy: f32,
+    half_w: f32,
+    half_h: f32,
+}
+
+/// Andrew's monotone chain convex hull + edge-aligned minimum-area bounding rectangle.
+fn min_area_rect(points: &[(f32, f32)]) -> OrientedRect {
+    let hull = convex_hull(points);
+    if hull.len() < 3 {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(x, y) in points {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        return OrientedRect {
+            cx: (min_x + max_x) * 0.5,
+            cy: (min_y + max_y) * 0.5,
+            ux: 1.0,
+            uy: 0.0,
+            half_w: ((max_x - min_x) * 0.5).max(1.0),
+            half_h: ((max_y - min_y) * 0.5).max(1.0),
+        };
+    }
+
+    let mut best_area = f32::INFINITY;
+    let mut best = OrientedRect {
+        cx: 0.0,
+        cy: 0.0,
+        ux: 1.0,
+        uy: 0.0,
+        half_w: 1.0,
+        half_h: 1.0,
+    };
+
+    for i in 0..hull.len() {
+        let p0 = hull[i];
+        let p1 = hull[(i + 1) % hull.len()];
+        let dx = p1.0 - p0.0;
+        let dy = p1.1 - p0.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let vx = -uy;
+        let vy = ux;
+
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &(x, y) in &hull {
+            let u = x * ux + y * uy;
+            let v = x * vx + y * vy;
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+
+        let w = (max_u - min_u).max(1.0);
+        let h = (max_v - min_v).max(1.0);
+        let area = w * h;
+        if area < best_area {
+            best_area = area;
+            let cu = (min_u + max_u) * 0.5;
+            let cv = (min_v + max_v) * 0.5;
+            best = OrientedRect {
+                cx: cu * ux + cv * vx,
+                cy: cu * uy + cv * vy,
+                ux,
+                uy,
+                half_w: w * 0.5,
+                half_h: h * 0.5,
+            };
+        }
+    }
+
+    best
+}
+
+fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut pts = points.to_vec();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    pts.dedup();
+    if pts.len() <= 2 {
+        return pts;
+    }
+
+    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| -> f32 {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+
+    let mut lower = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Expand an oriented rectangle outward by DBNet distance `d = area * unclip_ratio / perimeter`.
+fn unclip_oriented_rect(r: OrientedRect, unclip_ratio: f32) -> [(f32, f32); 4] {
+    let w = r.half_w * 2.0;
+    let h = r.half_h * 2.0;
+    let area = w * h;
+    let perim = 2.0 * (w + h);
+    let d = if perim > 1e-4 {
+        (area * unclip_ratio) / perim
+    } else {
+        1.0
+    };
+    let hw = r.half_w + d;
+    let hh = r.half_h + d;
+    let vx = -r.uy;
+    let vy = r.ux;
+
+    [
+        (r.cx - hw * r.ux - hh * vx, r.cy - hw * r.uy - hh * vy),
+        (r.cx + hw * r.ux - hh * vx, r.cy + hw * r.uy - hh * vy),
+        (r.cx + hw * r.ux + hh * vx, r.cy + hw * r.uy + hh * vy),
+        (r.cx - hw * r.ux + hh * vx, r.cy - hw * r.uy + hh * vy),
+    ]
+}
+
+/// Order 4 quad corners clockwise as `[top-left, top-right, bottom-right, bottom-left]`.
+fn order_quad_points(mut pts: [(f32, f32); 4]) -> [(f32, f32); 4] {
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let (tl, bl) = if pts[0].1 <= pts[1].1 {
+        (pts[0], pts[1])
+    } else {
+        (pts[1], pts[0])
+    };
+    let (tr, br) = if pts[2].1 <= pts[3].1 {
+        (pts[2], pts[3])
+    } else {
+        (pts[3], pts[2])
+    };
+    [tl, tr, br, bl]
+}
+
+#[inline]
+fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = a.0 - b.0;
+    let dy = a.1 - b.1;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Extract a rectified horizontal RGB crop from an oriented 4-point quad using bilinear sampling.
+/// Falls back to a fast direct axis-aligned crop when the box is nearly horizontal (< 1.5 deg tilt).
+fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbImage> {
+    let [tl, tr, br, bl] = q.pts;
+    let dst_w = dist(tl, tr).max(dist(bl, br)).round() as u32;
+    let dst_h = dist(tl, bl).max(dist(tr, br)).round() as u32;
+    if dst_w < 2 || dst_h < 2 {
+        return None;
+    }
+
+    // Fast path for axis-aligned horizontal boxes (avoids bilinear resampling overhead)
+    let dy_top = (tr.1 - tl.1).abs();
+    let dx_top = (tr.0 - tl.0).abs().max(1.0);
+    if dy_top / dx_top < 0.025 && (bl.0 - tl.0).abs() / (bl.1 - tl.1).abs().max(1.0) < 0.025 {
+        let x1 = (q.x1.floor() as i32 - 2).clamp(0, img.width() as i32 - 1) as u32;
+        let y1 = (q.y1.floor() as i32 - 2).clamp(0, img.height() as i32 - 1) as u32;
+        let x2 = (q.x2.ceil() as i32 + 2).clamp(1, img.width() as i32) as u32;
+        let y2 = (q.y2.ceil() as i32 + 2).clamp(1, img.height() as i32) as u32;
+        if x2 <= x1 + 1 || y2 <= y1 + 1 {
+            return None;
+        }
+        return Some(image::imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image());
+    }
+
+    // Bilinear quad-to-rectangle warp: P(u, v) = (1-v)*((1-u)*tl + u*tr) + v*((1-u)*bl + u*br)
+    // Exact for any affine / rotated rectangle and avoids matrix singularities.
+    let src_w = img.width() as i32;
+    let src_h = img.height() as i32;
+    let src_raw = img.as_raw();
+    let mut dst_buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
+
+    let inv_w = if dst_w > 1 {
+        1.0 / (dst_w - 1) as f32
+    } else {
+        0.0
+    };
+    let inv_h = if dst_h > 1 {
+        1.0 / (dst_h - 1) as f32
+    } else {
+        0.0
+    };
+
+    for y in 0..dst_h {
+        let v = y as f32 * inv_h;
+        let omv = 1.0 - v;
+        let lx = omv * tl.0 + v * bl.0;
+        let ly = omv * tl.1 + v * bl.1;
+        let rx = omv * tr.0 + v * br.0;
+        let ry = omv * tr.1 + v * br.1;
+        let row_off = (y as usize) * (dst_w as usize) * 3;
+
+        for x in 0..dst_w {
+            let u = x as f32 * inv_w;
+            let sx = lx + u * (rx - lx);
+            let sy = ly + u * (ry - ly);
+
+            let x0 = sx.floor() as i32;
+            let y0 = sy.floor() as i32;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+
+            let cx0 = x0.clamp(0, src_w - 1) as usize;
+            let cx1 = (x0 + 1).clamp(0, src_w - 1) as usize;
+            let cy0 = y0.clamp(0, src_h - 1) as usize;
+            let cy1 = (y0 + 1).clamp(0, src_h - 1) as usize;
+
+            let i00 = (cy0 * src_w as usize + cx0) * 3;
+            let i10 = (cy0 * src_w as usize + cx1) * 3;
+            let i01 = (cy1 * src_w as usize + cx0) * 3;
+            let i11 = (cy1 * src_w as usize + cx1) * 3;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let d = row_off + (x as usize) * 3;
+            for c in 0..3 {
+                let val = src_raw[i00 + c] as f32 * w00
+                    + src_raw[i10 + c] as f32 * w10
+                    + src_raw[i01 + c] as f32 * w01
+                    + src_raw[i11 + c] as f32 * w11;
+                dst_buf[d + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    RgbImage::from_raw(dst_w, dst_h, dst_buf)
 }
 
 fn run_angle_cls(cls: &mut Session, crops: &mut [(usize, RgbImage)]) -> Result<(), OcrError> {
@@ -597,15 +924,13 @@ fn run_angle_cls(cls: &mut Session, crops: &mut [(usize, RgbImage)]) -> Result<(
             let base = b * 3 * hw;
 
             for y in 0..CLS_IMG_H as usize {
-                for x in 0..resized_w as usize {
-                    let src_idx = (y * resized_w as usize + x) * 3;
-                    let dst_idx = y * CLS_IMG_W as usize + x;
-                    let r = (raw[src_idx] as f32 / 255.0 - 0.5) / 0.5;
-                    let g = (raw[src_idx + 1] as f32 / 255.0 - 0.5) / 0.5;
-                    let bl = (raw[src_idx + 2] as f32 / 255.0 - 0.5) / 0.5;
-                    data[base + dst_idx] = bl;
-                    data[base + hw + dst_idx] = g;
-                    data[base + 2 * hw + dst_idx] = r;
+                let src_row = &raw[y * resized_w as usize * 3..(y + 1) * resized_w as usize * 3];
+                let dst_row = y * CLS_IMG_W as usize;
+                for (x, px) in src_row.chunks_exact(3).enumerate() {
+                    let dst_idx = dst_row + x;
+                    data[base + dst_idx] = px[2] as f32 * (2.0 / 255.0) - 1.0;
+                    data[base + hw + dst_idx] = px[1] as f32 * (2.0 / 255.0) - 1.0;
+                    data[base + 2 * hw + dst_idx] = px[0] as f32 * (2.0 / 255.0) - 1.0;
                 }
             }
         }
@@ -663,7 +988,6 @@ fn run_recognition(
         };
         let mut end = (cursor + 1).min(items.len());
         while end < items.len() && (end - cursor) < cap {
-            // Avoid mixing a 2x wider crop into a narrow mini-batch
             if items[end].1 > first_w.saturating_mul(2).max(256) {
                 break;
             }
@@ -674,7 +998,6 @@ fn run_recognition(
 
         let bs = batch.len();
         let batch_max_w = batch.iter().map(|&(_, tw)| tw).max().unwrap_or(32).max(32);
-        // Align batch width to multiple of 4 for NEON vector efficiency
         let pad_w = batch_max_w.div_ceil(4) * 4;
         let hw = (pad_w as usize) * (REC_IMG_H as usize);
         let mut data = vec![0.0f32; bs * 3 * hw];
@@ -686,17 +1009,13 @@ fn run_recognition(
             let base = b * 3 * hw;
 
             for y in 0..REC_IMG_H as usize {
+                let src_row = &raw[y * tw as usize * 3..(y + 1) * tw as usize * 3];
                 let row_dst = y * pad_w as usize;
-                let row_src = y * tw as usize;
-                for x in 0..tw as usize {
-                    let s = (row_src + x) * 3;
+                for (x, px) in src_row.chunks_exact(3).enumerate() {
                     let d = row_dst + x;
-                    let r = (raw[s] as f32 / 255.0 - 0.5) / 0.5;
-                    let g = (raw[s + 1] as f32 / 255.0 - 0.5) / 0.5;
-                    let bl = (raw[s + 2] as f32 / 255.0 - 0.5) / 0.5;
-                    data[base + d] = bl;
-                    data[base + hw + d] = g;
-                    data[base + 2 * hw + d] = r;
+                    data[base + d] = px[2] as f32 * (2.0 / 255.0) - 1.0;
+                    data[base + hw + d] = px[1] as f32 * (2.0 / 255.0) - 1.0;
+                    data[base + 2 * hw + d] = px[0] as f32 * (2.0 / 255.0) - 1.0;
                 }
             }
         }
@@ -768,73 +1087,87 @@ fn ctc_greedy_decode(
     (trimmed, avg_conf)
 }
 
-fn reconstruct_markdown(mut boxes: Vec<RecognizedBox>) -> (String, Option<f64>) {
+fn reconstruct_markdown(boxes: Vec<RecognizedBox>, single_column: bool) -> (String, Option<f64>) {
     let conf_sum: f64 = boxes.iter().map(|b| b.conf as f64).sum();
     let avg_conf = round2((conf_sum / boxes.len() as f64) * 100.0);
 
-    // 1. Sort top-to-bottom then left-to-right and cluster into visual lines
-    boxes.sort_by(|a, b| {
-        a.y_mid
-            .total_cmp(&b.y_mid)
-            .then_with(|| a.x.total_cmp(&b.x))
-    });
+    // 1. Segment into reading-order column regions via XY-Cut whitespace gutters
+    let layout_boxes: Vec<LayoutBox> = boxes
+        .iter()
+        .enumerate()
+        .map(|(id, b)| LayoutBox {
+            id,
+            x1: b.x1,
+            y1: b.y1,
+            x2: b.x2,
+            y2: b.y2,
+        })
+        .collect();
+    let regions = segment_reading_order(&layout_boxes, single_column);
 
-    let mut lines: Vec<Vec<RecognizedBox>> = Vec::new();
-    for b in boxes {
-        let fits_last = if let Some(last_line) = lines.last() {
-            let n = last_line.len() as f32;
-            let avg_mid = last_line.iter().map(|x| x.y_mid).sum::<f32>() / n;
-            let avg_h = last_line.iter().map(|x| x.h).sum::<f32>() / n;
-            (b.y_mid - avg_mid).abs() <= (avg_h * 0.6).max(8.0)
-        } else {
-            false
-        };
-        if fits_last {
-            if let Some(last_line) = lines.last_mut() {
-                last_line.push(b);
+    let mut all_paragraphs: Vec<String> = Vec::new();
+    for region_ids in regions {
+        let mut region_boxes: Vec<&RecognizedBox> = region_ids.iter().map(|&i| &boxes[i]).collect();
+        region_boxes.sort_by(|a, b| {
+            a.y_mid
+                .total_cmp(&b.y_mid)
+                .then_with(|| a.x1.total_cmp(&b.x1))
+        });
+
+        let mut lines: Vec<Vec<&RecognizedBox>> = Vec::new();
+        for b in region_boxes {
+            let fits_last = if let Some(last_line) = lines.last() {
+                let n = last_line.len() as f32;
+                let avg_mid = last_line.iter().map(|x| x.y_mid).sum::<f32>() / n;
+                let avg_h = last_line.iter().map(|x| x.h).sum::<f32>() / n;
+                (b.y_mid - avg_mid).abs() <= (avg_h * 0.6).max(8.0)
+            } else {
+                false
+            };
+            if fits_last {
+                if let Some(last_line) = lines.last_mut() {
+                    last_line.push(b);
+                }
+            } else {
+                lines.push(vec![b]);
             }
-        } else {
-            lines.push(vec![b]);
+        }
+
+        let mut rendered_lines: Vec<(f32, f32, String)> = Vec::with_capacity(lines.len());
+        for mut line in lines {
+            line.sort_by(|a, b| a.x1.total_cmp(&b.x1));
+            let y_top = line.iter().map(|b| b.y1).fold(f32::INFINITY, f32::min);
+            let avg_h = line.iter().map(|b| b.h).sum::<f32>() / line.len() as f32;
+            let text = line
+                .into_iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            rendered_lines.push((y_top, avg_h, text));
+        }
+
+        let mut current_para: Vec<String> = Vec::new();
+        let mut prev_y: Option<f32> = None;
+        let mut prev_h: Option<f32> = None;
+
+        for (y_top, h, text) in rendered_lines {
+            if let (Some(py), Some(ph)) = (prev_y, prev_h) {
+                let gap = y_top - (py + ph);
+                if gap > (ph * 0.9).max(14.0) && !current_para.is_empty() {
+                    all_paragraphs.push(current_para.join(" "));
+                    current_para.clear();
+                }
+            }
+            current_para.push(text);
+            prev_y = Some(y_top);
+            prev_h = Some(h);
+        }
+        if !current_para.is_empty() {
+            all_paragraphs.push(current_para.join(" "));
         }
     }
 
-    // 2. Sort words left-to-right on each line
-    let mut rendered_lines: Vec<(f32, f32, String)> = Vec::with_capacity(lines.len());
-    for mut line in lines {
-        line.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let y_top = line.iter().map(|b| b.y).fold(f32::INFINITY, f32::min);
-        let avg_h = line.iter().map(|b| b.h).sum::<f32>() / line.len() as f32;
-        let text = line
-            .into_iter()
-            .map(|b| b.text)
-            .collect::<Vec<_>>()
-            .join(" ");
-        rendered_lines.push((y_top, avg_h, text));
-    }
-
-    // 3. Group lines into paragraphs separated by larger vertical gaps
-    let mut paragraphs: Vec<String> = Vec::new();
-    let mut current_para: Vec<String> = Vec::new();
-    let mut prev_y: Option<f32> = None;
-    let mut prev_h: Option<f32> = None;
-
-    for (y_top, h, text) in rendered_lines {
-        if let (Some(py), Some(ph)) = (prev_y, prev_h) {
-            let gap = y_top - (py + ph);
-            if gap > (ph * 0.9).max(14.0) && !current_para.is_empty() {
-                paragraphs.push(current_para.join(" "));
-                current_para.clear();
-            }
-        }
-        current_para.push(text);
-        prev_y = Some(y_top);
-        prev_h = Some(h);
-    }
-    if !current_para.is_empty() {
-        paragraphs.push(current_para.join(" "));
-    }
-
-    let md = paragraphs
+    let md = all_paragraphs
         .into_iter()
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
@@ -849,4 +1182,29 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_area_rect_fits_tilted_strip_tightly() {
+        // Points along a 10-degree tilted 100x10 rectangle
+        let angle = 10.0_f32.to_radians();
+        let (ca, sa) = (angle.cos(), angle.sin());
+        let mut pts = Vec::new();
+        for x in [0.0f32, 100.0] {
+            for y in [0.0f32, 10.0] {
+                pts.push((x * ca - y * sa, x * sa + y * ca));
+            }
+        }
+        let r = min_area_rect(&pts);
+        let area = (r.half_w * 2.0) * (r.half_h * 2.0);
+        // True area is 1000; axis-aligned bbox area would be ~2700
+        assert!(
+            area < 1050.0,
+            "expected tight oriented area ~1000, got {area}"
+        );
+    }
 }

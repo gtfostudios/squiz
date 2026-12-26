@@ -1,15 +1,14 @@
 # Roadmap & TODO
 
-`squiz` is pre-1.0 (`v0.2.0`). Core PDF, image OCR, Office, HTML, CLI, and loopback HTTP daemon workflows are working and tested.
+`squiz` is pre-1.0 (`v0.3.0`). Core PDF (single/multi-column + native GFM tables), rotated-quad image OCR, Office/Email/Archive, HTML, batch CLI, loopback HTTP daemon, and stdio MCP workflows are working and tested.
 
 ## Planned
 
-- **Non-English recognition packs:** Optional `squiz setup --lang <code|latin|cjk>` to fetch additional PP-OCRv5 language recognition models and dictionaries.
-- **Rotated / skewed text boxes:** Perspective four-point warp (`minAreaRect`) for angled receipts and phone photos in addition to axis-aligned crops.
-- **PDF table geometry recovery:** Detect multi-column ruled tables in native PDFs and emit GFM Markdown tables directly.
 - **Optional GPU execution providers:** Compile-time feature flags for CUDA / CoreML / DirectML via `ort` for desktop workstations.
 - **macOS and Windows `setup` targets:** Automated `libonnxruntime` and `pdfium` archive URLs for `macos-aarch64`, `macos-x86_64`, and `windows-x64`.
 - **SHA-256 verification in `squiz setup`:** Pin checksums for ONNX Runtime releases and model weights.
+- **PP-OCRv6 unified multilingual pack:** Add `--lang v6` once stable ONNX mirrors settle.
+- **Richer email & ODF fidelity:** Multipart MIME attachment extraction (`.eml` -> nested PDF/DOCX conversion) and ODT table rendering.
 
 ## Intentionally Out of Scope
 

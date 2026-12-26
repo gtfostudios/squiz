@@ -1,0 +1,438 @@
+//! Pure-Rust document layout analysis: recursive XY-Cut multi-column reading order
+//! and native column-aligned GFM table detection.
+//!
+//! Shared by both `pdf.rs` (PDFium text runs) and `ocr_engine.rs` (recognized OCR boxes).
+
+/// A positioned text element in top-down page coordinates (`y1 < y2`, `x1 < x2`).
+#[derive(Debug, Clone)]
+pub struct LayoutBox {
+    pub id: usize,
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
+
+impl LayoutBox {
+    #[inline]
+    pub fn width(&self) -> f32 {
+        (self.x2 - self.x1).max(0.0)
+    }
+
+    #[inline]
+    pub fn height(&self) -> f32 {
+        (self.y2 - self.y1).max(0.0)
+    }
+
+    #[inline]
+    pub fn y_mid(&self) -> f32 {
+        (self.y1 + self.y2) * 0.5
+    }
+}
+
+/// Partition boxes into reading-order groups (columns/regions) using recursive XY-Cut
+/// whitespace-gutter detection.
+///
+/// When `single_column` is true, returns all box IDs in a single group sorted top-to-bottom.
+/// Otherwise, splits horizontally across wide vertical whitespace gutters (leaving full-width
+/// header/footer banners intact above/below the column split).
+pub fn segment_reading_order(boxes: &[LayoutBox], single_column: bool) -> Vec<Vec<usize>> {
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+    let all_ids: Vec<usize> = (0..boxes.len()).collect();
+    if single_column || boxes.len() < 4 {
+        return vec![all_ids];
+    }
+
+    let mut heights: Vec<f32> = boxes.iter().map(LayoutBox::height).collect();
+    heights.sort_by(|a, b| a.total_cmp(b));
+    let median_h = heights[heights.len() / 2].max(8.0);
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    xy_cut_recursive(boxes, &all_ids, median_h, 0, &mut groups);
+    groups
+}
+
+fn xy_cut_recursive(
+    boxes: &[LayoutBox],
+    indices: &[usize],
+    median_h: f32,
+    depth: usize,
+    out: &mut Vec<Vec<usize>>,
+) {
+    if indices.len() < 4 || depth >= 4 {
+        out.push(indices.to_vec());
+        return;
+    }
+
+    // 1. Compute region bounding box
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &i in indices {
+        let b = &boxes[i];
+        min_x = min_x.min(b.x1);
+        max_x = max_x.max(b.x2);
+        min_y = min_y.min(b.y1);
+        max_y = max_y.max(b.y2);
+    }
+    let region_w = max_x - min_x;
+    if region_w < median_h * 10.0 {
+        out.push(indices.to_vec());
+        return;
+    }
+
+    // 2. First check for a clean full-region vertical whitespace gutter
+    if let Some(split_x) = find_vertical_gutter(boxes, indices, min_x, max_x, median_h) {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for &i in indices {
+            if (boxes[i].x1 + boxes[i].x2) * 0.5 < split_x {
+                left.push(i);
+            } else {
+                right.push(i);
+            }
+        }
+        if left.len() >= 2 && right.len() >= 2 {
+            xy_cut_recursive(boxes, &left, median_h, depth + 1, out);
+            xy_cut_recursive(boxes, &right, median_h, depth + 1, out);
+            return;
+        }
+    }
+
+    // 3. Otherwise, peel off full-width horizontal bands (e.g. a title banner above 2 columns)
+    //    and re-try vertical column splitting on each vertical band.
+    if let Some((split_y, top, bottom)) =
+        find_horizontal_band_split(boxes, indices, min_x, max_x, median_h)
+    {
+        let _ = split_y;
+        xy_cut_recursive(boxes, &top, median_h, depth + 1, out);
+        xy_cut_recursive(boxes, &bottom, median_h, depth + 1, out);
+        return;
+    }
+
+    out.push(indices.to_vec());
+}
+
+/// Find the widest empty vertical gutter strictly inside the middle 70% of `[min_x, max_x]`
+/// that cleanly separates >= 2 multi-line column clusters without slicing through any box.
+fn find_vertical_gutter(
+    boxes: &[LayoutBox],
+    indices: &[usize],
+    min_x: f32,
+    max_x: f32,
+    median_h: f32,
+) -> Option<f32> {
+    let region_w = max_x - min_x;
+    // Merge x-intervals of all boxes in this region
+    let mut intervals: Vec<(f32, f32)> = indices
+        .iter()
+        .map(|&i| (boxes[i].x1, boxes[i].x2))
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut merged: Vec<(f32, f32)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 1.0 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    if merged.len() < 2 {
+        return None;
+    }
+
+    let min_gutter = (median_h * 1.6).max(16.0);
+    let left_bound = min_x + region_w * 0.15;
+    let right_bound = max_x - region_w * 0.15;
+
+    let mut best_gap = 0.0f32;
+    let mut best_mid = None;
+
+    for pair in merged.windows(2) {
+        let gap_start = pair[0].1;
+        let gap_end = pair[1].0;
+        let gap = gap_end - gap_start;
+        let mid = (gap_start + gap_end) * 0.5;
+        if gap >= min_gutter && mid >= left_bound && mid <= right_bound && gap > best_gap {
+            // Verify both sides have at least 2 distinct vertical lines (avoids splitting a 1-line table)
+            let left_lines = count_distinct_lines(boxes, indices, |b| b.x2 <= mid);
+            let right_lines = count_distinct_lines(boxes, indices, |b| b.x1 >= mid);
+            if left_lines >= 2 && right_lines >= 2 {
+                best_gap = gap;
+                best_mid = Some(mid);
+            }
+        }
+    }
+
+    best_mid
+}
+
+/// Find a horizontal split that separates full-width banner/header blocks from multi-column body blocks.
+fn find_horizontal_band_split(
+    boxes: &[LayoutBox],
+    indices: &[usize],
+    min_x: f32,
+    max_x: f32,
+    median_h: f32,
+) -> Option<(f32, Vec<usize>, Vec<usize>)> {
+    let region_w = max_x - min_x;
+    let mid_x = min_x + region_w * 0.5;
+
+    // Identify boxes that span across the center (wider than 55% of region or crossing center)
+    let mut y_intervals: Vec<(f32, f32, bool)> = indices
+        .iter()
+        .map(|&i| {
+            let b = &boxes[i];
+            let spans_center = b.x1 < mid_x && b.x2 > mid_x && b.width() > region_w * 0.35;
+            (b.y1, b.y2, spans_center)
+        })
+        .collect();
+    y_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Only attempt horizontal band peeling if at least one box spans center AND others do not
+    if !y_intervals.iter().any(|x| x.2) || y_intervals.iter().all(|x| x.2) {
+        return None;
+    }
+
+    // Look for a clean Y gap between a center-spanning band and a non-spanning band
+    let mut cur_max_y = y_intervals[0].1;
+    let mut cur_has_span = y_intervals[0].2;
+
+    for &(y1, y2, spans) in y_intervals.iter().skip(1) {
+        if y1 >= cur_max_y - (median_h * 0.15) && spans != cur_has_span {
+            let split_y = (cur_max_y + y1) * 0.5;
+            let mut top = Vec::new();
+            let mut bottom = Vec::new();
+            for &i in indices {
+                if boxes[i].y_mid() < split_y {
+                    top.push(i);
+                } else {
+                    bottom.push(i);
+                }
+            }
+            if !top.is_empty() && !bottom.is_empty() {
+                return Some((split_y, top, bottom));
+            }
+        }
+        cur_max_y = cur_max_y.max(y2);
+        cur_has_span = cur_has_span || spans;
+    }
+
+    None
+}
+
+fn count_distinct_lines<F>(boxes: &[LayoutBox], indices: &[usize], pred: F) -> usize
+where
+    F: Fn(&LayoutBox) -> bool,
+{
+    let mut ys: Vec<f32> = indices
+        .iter()
+        .map(|&i| &boxes[i])
+        .filter(|b| pred(b))
+        .map(LayoutBox::y_mid)
+        .collect();
+    if ys.is_empty() {
+        return 0;
+    }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    let mut lines = 1usize;
+    let mut last_y = ys[0];
+    for y in ys.into_iter().skip(1) {
+        if (y - last_y).abs() > 6.0 {
+            lines += 1;
+            last_y = y;
+        }
+    }
+    lines
+}
+
+/// A cell span on a single visual line (used for native PDF table recovery).
+#[derive(Debug, Clone)]
+pub struct LineCell {
+    pub x1: f32,
+    pub x2: f32,
+    pub text: String,
+}
+
+/// Group horizontally separated spans on a line into candidate table cells.
+/// Two runs belong to different cells when the gap between them exceeds `col_gap_thresh`.
+pub fn split_line_into_cells(runs: &[(f32, f32, &str)], col_gap_thresh: f32) -> Vec<LineCell> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let mut cells: Vec<LineCell> = Vec::new();
+    for &(x1, x2, text) in runs {
+        if let Some(last) = cells.last_mut() {
+            if x1 - last.x2 < col_gap_thresh {
+                if !last.text.is_empty() && !text.is_empty() {
+                    last.text.push(' ');
+                }
+                last.text.push_str(text);
+                last.x2 = last.x2.max(x2);
+                continue;
+            }
+        }
+        cells.push(LineCell {
+            x1,
+            x2,
+            text: text.to_string(),
+        });
+    }
+    cells
+}
+
+/// Check if a sequence of multi-cell rows shares aligned column X-bands and render as a GFM table.
+/// Returns `None` if fewer than 2 rows or columns do not align consistently.
+pub fn try_render_aligned_table(rows: &[Vec<LineCell>]) -> Option<String> {
+    if rows.len() < 2 {
+        return None;
+    }
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if !(2..=12).contains(&max_cols) {
+        return None;
+    }
+
+    // Build column X-intervals from rows that have >= 2 cells
+    let mut col_bands: Vec<(f32, f32)> = Vec::new();
+    for row in rows {
+        for cell in row {
+            if let Some(band) = col_bands
+                .iter_mut()
+                .find(|(bx1, bx2)| cell.x1 <= *bx2 + 12.0 && cell.x2 >= *bx1 - 12.0)
+            {
+                band.0 = band.0.min(cell.x1);
+                band.1 = band.1.max(cell.x2);
+            } else {
+                col_bands.push((cell.x1, cell.x2));
+            }
+        }
+    }
+    col_bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Merge any bands that overlapped after expansion
+    let mut merged_bands: Vec<(f32, f32)> = Vec::new();
+    for (s, e) in col_bands {
+        if let Some(last) = merged_bands.last_mut() {
+            if s <= last.1 + 8.0 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged_bands.push((s, e));
+    }
+
+    let ncols = merged_bands.len();
+    if !(2..=12).contains(&ncols) {
+        return None;
+    }
+
+    // Map each row's cells into the aligned column slots
+    let mut grid: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut grid_row = vec![String::new(); ncols];
+        for cell in row {
+            let mid = (cell.x1 + cell.x2) * 0.5;
+            let col_idx = merged_bands
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = ((a.0 + a.1) * 0.5 - mid).abs();
+                    let db = ((b.0 + b.1) * 0.5 - mid).abs();
+                    da.total_cmp(&db)
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            if !grid_row[col_idx].is_empty() {
+                grid_row[col_idx].push(' ');
+            }
+            grid_row[col_idx].push_str(cell.text.trim());
+        }
+        grid.push(grid_row);
+    }
+
+    Some(crate::office::render_markdown_table(&grid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xy_cut_separates_two_columns_below_full_width_title() {
+        let boxes = vec![
+            // Full-width title banner at top
+            LayoutBox {
+                id: 0,
+                x1: 70.0,
+                y1: 40.0,
+                x2: 520.0,
+                y2: 60.0,
+            },
+            // Left column (2 lines)
+            LayoutBox {
+                id: 1,
+                x1: 70.0,
+                y1: 90.0,
+                x2: 260.0,
+                y2: 102.0,
+            },
+            LayoutBox {
+                id: 2,
+                x1: 70.0,
+                y1: 110.0,
+                x2: 260.0,
+                y2: 122.0,
+            },
+            // Right column (2 lines)
+            LayoutBox {
+                id: 3,
+                x1: 320.0,
+                y1: 90.0,
+                x2: 520.0,
+                y2: 102.0,
+            },
+            LayoutBox {
+                id: 4,
+                x1: 320.0,
+                y1: 110.0,
+                x2: 520.0,
+                y2: 122.0,
+            },
+        ];
+        let groups = segment_reading_order(&boxes, false);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0], vec![0]);
+        assert_eq!(groups[1], vec![1, 2]);
+        assert_eq!(groups[2], vec![3, 4]);
+    }
+
+    #[test]
+    fn aligned_table_renders_gfm() {
+        let r1 = split_line_into_cells(
+            &[
+                (50.0, 110.0, "Region"),
+                (200.0, 240.0, "Units"),
+                (340.0, 400.0, "Revenue"),
+            ],
+            20.0,
+        );
+        let r2 = split_line_into_cells(
+            &[
+                (50.0, 90.0, "APAC"),
+                (200.0, 245.0, "14200"),
+                (340.0, 395.0, "842000"),
+            ],
+            20.0,
+        );
+        let md = try_render_aligned_table(&[r1, r2]).expect("must detect 3-col table");
+        assert!(md.contains("| Region | Units | Revenue |"));
+        assert!(md.contains("| APAC | 14200 | 842000 |"));
+    }
+}

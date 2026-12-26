@@ -1,24 +1,4 @@
-//! `squiz` - Standalone Rust local OCR and document-to-Markdown engine.
-//!
-//! Supports both one-shot CLI conversion (`squiz convert <file>`) and a low-memory
-//! loopback HTTP API daemon (`squiz serve`, default `127.0.0.1:8083`) exposing
-//! `/health`, `/formats`, `/convert`, and `/convert-url`.
-//!
-//! Engines:
-//! - PDF (native text + scanned OCR fallback): `pdfium-render` (`libpdfium.so`)
-//! - Image OCR (PNG/JPG/WebP/TIFF/BMP/GIF): ONNX Runtime (`ort`) + PP-OCRv4 Det / PP-OCRv5 Rec
-//! - Office & web documents: `calamine`, `quick-xml`, `sqwsh` (zip-reader), `htmd`, `scraper`
-//! - Markdown normalization, TOC & RAG chunking: `scribbly-md`
-
-mod cli;
-mod config;
-mod fetcher;
-mod html;
-mod ocr_engine;
-mod office;
-mod pages;
-mod pdf;
-mod types;
+//! `squiz` binary entrypoint — CLI, loopback HTTP API daemon, and stdio MCP server.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,21 +15,17 @@ use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::cli::{run_convert_cli, run_init, run_selftest, run_setup, run_status, Cli, Commands};
-use crate::config::AppConfig;
-use crate::fetcher::{build_safe_http_client, fetch_public_url};
-use crate::html::convert_html_bytes;
-use crate::ocr_engine::OcrEngine;
-use crate::office::convert_office_bytes;
-use crate::pages::{
-    clean_markdown, detect_extension, supported_formats_map, word_count, HTML_EXTS, IMAGE_EXTS,
-    OFFICE_EXTS, TEXT_EXTS,
+use squiz::cli::{
+    run_convert_cli, run_init, run_selftest, run_setup, run_status, Cli, Commands, ConvertCliOpts,
 };
-use crate::pdf::PdfEngine;
-use crate::types::{
-    ConversionResult, ConvertMetadata, ConvertMode, ConvertResponse, FormatsResponse,
-    HealthResponse, OcrError, PageResult,
-};
+use squiz::config::AppConfig;
+use squiz::fetcher::{build_safe_http_client, fetch_public_url};
+use squiz::mcp::run_mcp_stdio;
+use squiz::ocr_engine::OcrEngine;
+use squiz::pages::supported_formats_map;
+use squiz::pdf::PdfEngine;
+use squiz::types::{ConvertMode, ConvertResponse, FormatsResponse, HealthResponse, OcrError};
+use squiz::{build_response, run_conversion, sha256_hex};
 
 struct AppState {
     started_at: Instant,
@@ -89,6 +65,8 @@ struct Base64ConvertPayload {
     include_pages: Option<bool>,
     include_chunks: Option<bool>,
     include_plain_text: Option<bool>,
+    include_boxes: Option<bool>,
+    single_column: Option<bool>,
     chunk_max_chars: Option<usize>,
 }
 
@@ -100,6 +78,8 @@ struct UrlConvertPayload {
     include_pages: Option<bool>,
     include_chunks: Option<bool>,
     include_plain_text: Option<bool>,
+    include_boxes: Option<bool>,
+    single_column: Option<bool>,
     chunk_max_chars: Option<usize>,
 }
 
@@ -135,7 +115,12 @@ async fn main() {
             json,
             chunks,
             plain_text,
+            boxes,
+            frontmatter,
+            single_column,
             out,
+            out_dir,
+            incremental,
             lib_dir,
             models_dir,
         }) => match AppConfig::load(
@@ -148,22 +133,30 @@ async fn main() {
             Ok(cfg) => run_convert_cli(
                 &cfg,
                 &file,
-                &mode,
-                pages,
-                json,
-                chunks,
-                plain_text,
-                out.as_deref(),
+                &ConvertCliOpts {
+                    mode_raw: mode,
+                    pages,
+                    as_json: json,
+                    include_chunks: chunks,
+                    include_plain_text: plain_text,
+                    include_boxes: boxes,
+                    frontmatter,
+                    single_column,
+                    out_path: out,
+                    out_dir,
+                    incremental,
+                },
             ),
             Err(e) => Err(e),
         },
         Some(Commands::Setup {
             dir,
+            lang,
             skip_libs,
             skip_models,
             dry_run,
             force,
-        }) => run_setup(&dir, skip_libs, skip_models, dry_run, force).await,
+        }) => run_setup(&dir, &lang, skip_libs, skip_models, dry_run, force).await,
         Some(Commands::Init { output, force }) => run_init(&output, force),
         Some(Commands::Selftest {
             dir,
@@ -180,6 +173,19 @@ async fn main() {
             Err(e) => Err(e),
         },
         Some(Commands::Status { url, json }) => run_status(&url, json).await,
+        Some(Commands::Mcp {
+            lib_dir,
+            models_dir,
+        }) => match AppConfig::load(
+            cfg_path,
+            None,
+            None,
+            lib_dir.as_deref(),
+            models_dir.as_deref(),
+        ) {
+            Ok(cfg) => run_mcp_stdio(cfg).await,
+            Err(e) => Err(e),
+        },
     };
 
     if let Err(err) = result {
@@ -215,7 +221,6 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         http_client,
     });
 
-    // Background idle model unloader so low-RAM hosts reclaim ONNX memory between sporadic jobs
     if cfg.idle_unload_secs > 0 {
         let ocr_bg = Arc::clone(&ocr);
         tokio::spawn(async move {
@@ -229,7 +234,6 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         });
     }
 
-    // Allow headroom for base64 (+33%) + multipart headers while strictly enforcing max_file_bytes in handlers
     let body_limit = (cfg.max_file_bytes * 4) / 3 + (4 * 1024 * 1024);
 
     let app = Router::new()
@@ -282,7 +286,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         ok: true,
         status: "online",
         service: "squiz.service",
-        engine: "Rust (PDFium + PP-OCRv4 Det + PP-OCRv5 English Rec + Calamine/QuickXML/HTMD)",
+        engine: "Rust (PDFium + PP-OCRv4/v5 Rotated-Quad OCR + XY-Cut Layout + Office/Email/HTML)",
         compute: state.compute_label.clone(),
         max_file_bytes: state.max_file_bytes,
         max_pdf_pages: state.max_pdf_pages,
@@ -310,6 +314,8 @@ struct ParsedConvertInput {
     include_pages: bool,
     include_chunks: bool,
     include_plain_text: bool,
+    include_boxes: bool,
+    single_column: bool,
     chunk_max_chars: usize,
 }
 
@@ -327,7 +333,6 @@ async fn convert_handler(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    // 1. Parse either multipart/form-data (`file`) or application/json (`file_base64`)
     let ParsedConvertInput {
         raw,
         filename,
@@ -337,6 +342,8 @@ async fn convert_handler(
         include_pages,
         include_chunks,
         include_plain_text,
+        include_boxes,
+        single_column,
         chunk_max_chars,
     } = if ct.starts_with("multipart/form-data") {
         let multipart = axum::extract::FromRequest::from_request(req, &state)
@@ -355,7 +362,6 @@ async fn convert_handler(
         ));
     };
 
-    // 2. Acquire bounded concurrency slot before running CPU/memory-heavy parsing/OCR
     let _permit = state
         .job_semaphore
         .acquire()
@@ -363,6 +369,7 @@ async fn convert_handler(
         .map_err(|_| OcrError::internal("Concurrency semaphore closed"))?;
 
     let input_len = raw.len();
+    let sha = sha256_hex(&raw);
     let fname_clone = filename.clone();
     let ocr = Arc::clone(&state.ocr);
     let pdf = Arc::clone(&state.pdf);
@@ -377,6 +384,8 @@ async fn convert_handler(
             page_spec,
             None,
             max_bytes,
+            single_column,
+            include_boxes,
             &ocr,
             &pdf,
         )
@@ -389,6 +398,7 @@ async fn convert_handler(
         None,
         filename,
         input_len,
+        Some(sha),
         res,
         latency_ms,
         include_pages,
@@ -415,13 +425,13 @@ async fn convert_url_handler(
     let include_pages = body.include_pages.unwrap_or(true);
     let include_chunks = body.include_chunks.unwrap_or(false);
     let include_plain_text = body.include_plain_text.unwrap_or(false);
+    let include_boxes = body.include_boxes.unwrap_or(false);
+    let single_column = body.single_column.unwrap_or(false);
     let chunk_max_chars = body.chunk_max_chars.unwrap_or(1200);
 
-    // 1. Fetch remote document safely with SSRF DNS-hook protection
     let (final_url, filename, content_type, raw) =
         fetch_public_url(&state.http_client, &raw_url, state.max_file_bytes).await?;
 
-    // 2. Acquire concurrency permit & convert
     let _permit = state
         .job_semaphore
         .acquire()
@@ -429,6 +439,7 @@ async fn convert_url_handler(
         .map_err(|_| OcrError::internal("Concurrency semaphore closed"))?;
 
     let input_len = raw.len();
+    let sha = sha256_hex(&raw);
     let fname_clone = filename.clone();
     let base_url_clone = final_url.clone();
     let ocr = Arc::clone(&state.ocr);
@@ -444,6 +455,8 @@ async fn convert_url_handler(
             page_spec,
             Some(&base_url_clone),
             max_bytes,
+            single_column,
+            include_boxes,
             &ocr,
             &pdf,
         )
@@ -456,6 +469,7 @@ async fn convert_url_handler(
         Some(final_url),
         filename,
         input_len,
+        Some(sha),
         res,
         latency_ms,
         include_pages,
@@ -477,6 +491,8 @@ async fn parse_multipart(
     let mut include_pages = true;
     let mut include_chunks = false;
     let mut include_plain_text = false;
+    let mut include_boxes = false;
+    let mut single_column = false;
     let mut chunk_max_chars = 1200usize;
 
     while let Some(mut field) = multipart
@@ -538,6 +554,18 @@ async fn parse_multipart(
                     include_plain_text = matches!(lower.as_str(), "1" | "true" | "yes");
                 }
             }
+            "include_boxes" => {
+                if let Ok(t) = field.text().await {
+                    let lower = t.trim().to_ascii_lowercase();
+                    include_boxes = matches!(lower.as_str(), "1" | "true" | "yes");
+                }
+            }
+            "single_column" => {
+                if let Ok(t) = field.text().await {
+                    let lower = t.trim().to_ascii_lowercase();
+                    single_column = matches!(lower.as_str(), "1" | "true" | "yes");
+                }
+            }
             "chunk_max_chars" => {
                 if let Ok(t) = field.text().await {
                     if let Ok(v) = t.trim().parse::<usize>() {
@@ -560,6 +588,8 @@ async fn parse_multipart(
         include_pages,
         include_chunks,
         include_plain_text,
+        include_boxes,
+        single_column,
         chunk_max_chars,
     })
 }
@@ -605,6 +635,8 @@ fn parse_base64_payload(
     let include_pages = body.include_pages.unwrap_or(true);
     let include_chunks = body.include_chunks.unwrap_or(false);
     let include_plain_text = body.include_plain_text.unwrap_or(false);
+    let include_boxes = body.include_boxes.unwrap_or(false);
+    let single_column = body.single_column.unwrap_or(false);
     let chunk_max_chars = body.chunk_max_chars.unwrap_or(1200);
 
     Ok(ParsedConvertInput {
@@ -616,149 +648,8 @@ fn parse_base64_payload(
         include_pages,
         include_chunks,
         include_plain_text,
+        include_boxes,
+        single_column,
         chunk_max_chars,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_conversion(
-    raw: Vec<u8>,
-    filename: &str,
-    content_type: Option<&str>,
-    mode: ConvertMode,
-    page_spec: Option<String>,
-    base_url: Option<&str>,
-    max_file_bytes: usize,
-    ocr: &OcrEngine,
-    pdf: &PdfEngine,
-) -> Result<ConversionResult, OcrError> {
-    if raw.is_empty() {
-        return Err(OcrError::bad_request("Input file is empty."));
-    }
-    if raw.len() > max_file_bytes {
-        return Err(OcrError::payload_too_large(format!(
-            "File exceeds maximum size of {max_file_bytes} bytes."
-        )));
-    }
-
-    let ext = detect_extension(filename, content_type, &raw);
-    let ext_s = ext.as_str();
-
-    if ext_s == ".pdf" {
-        return pdf.convert_pdf_bytes(raw, mode, page_spec);
-    }
-    if IMAGE_EXTS.contains(&ext_s) {
-        return ocr.convert_image_bytes(&raw, ext_s);
-    }
-    if HTML_EXTS.contains(&ext_s) {
-        let (md, title) = convert_html_bytes(&raw, base_url);
-        let chars = md.chars().count();
-        let words = word_count(&md);
-        return Ok(ConversionResult {
-            markdown: md.clone(),
-            pages: vec![PageResult {
-                page: 1,
-                method: "html_markdown".to_string(),
-                chars,
-                words,
-                confidence: None,
-                markdown: md,
-            }],
-            total_pages: 1,
-            processed_pages: 1,
-            method: "html_markdown".to_string(),
-            avg_confidence: None,
-            detected_ext: ext,
-            title: Some(title),
-        });
-    }
-    if OFFICE_EXTS.contains(&ext_s) {
-        return convert_office_bytes(&raw, ext_s);
-    }
-    if TEXT_EXTS.contains(&ext_s) {
-        let text = match std::str::from_utf8(&raw) {
-            Ok(s) => s.to_string(),
-            Err(_) => raw.iter().map(|&b| b as char).collect(),
-        };
-        let md = clean_markdown(&text);
-        let chars = md.chars().count();
-        let words = word_count(&md);
-        return Ok(ConversionResult {
-            markdown: md.clone(),
-            pages: vec![PageResult {
-                page: 1,
-                method: "plain_text".to_string(),
-                chars,
-                words,
-                confidence: None,
-                markdown: md,
-            }],
-            total_pages: 1,
-            processed_pages: 1,
-            method: "plain_text".to_string(),
-            avg_confidence: None,
-            detected_ext: ext,
-            title: None,
-        });
-    }
-
-    Err(OcrError::unsupported_media(format!(
-        "Unsupported file format ({ext})"
-    )))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_response(
-    url: Option<String>,
-    filename: String,
-    input_bytes: usize,
-    res: ConversionResult,
-    latency_ms: u64,
-    include_pages: bool,
-    include_chunks: bool,
-    include_plain_text: bool,
-    chunk_max_chars: usize,
-) -> ConvertResponse {
-    let chars = res.markdown.chars().count();
-    let words = word_count(&res.markdown);
-    let toc_entries = scribbly_md::extract_toc(&res.markdown);
-    let toc = if toc_entries.is_empty() {
-        None
-    } else {
-        Some(toc_entries)
-    };
-    let plain_text = if include_plain_text {
-        Some(scribbly_md::extract_plain_text(&res.markdown))
-    } else {
-        None
-    };
-    let chunks = if include_chunks {
-        Some(scribbly_md::chunk_markdown(&res.markdown, chunk_max_chars))
-    } else {
-        None
-    };
-
-    ConvertResponse {
-        ok: true,
-        url,
-        filename,
-        detected_ext: res.detected_ext,
-        method: res.method,
-        text: res.markdown.clone(),
-        markdown: res.markdown,
-        metadata: ConvertMetadata {
-            total_pages: res.total_pages,
-            processed_pages: res.processed_pages,
-            input_bytes,
-            chars,
-            words,
-            avg_confidence: res.avg_confidence,
-            title: res.title,
-        },
-        latency_ms,
-        pages: if include_pages { Some(res.pages) } else { None },
-        toc,
-        plain_text,
-        chunks,
-    }
 }

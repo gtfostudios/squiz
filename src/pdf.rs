@@ -1,6 +1,6 @@
 //! PDF-to-Markdown and scanned-PDF rasterization via dynamically loaded `libpdfium.so` (`pdfium-render`).
 //! Owns a dedicated single-thread PDFium actor (zero `unsafe Send`) for thread-safe native text layout
-//! reconstruction and zero-PNG-round-trip RGB rasterization into `OcrEngine`.
+//! reconstruction (multi-column XY-Cut + GFM table recovery) and pipelined RGB rasterization into `OcrEngine`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -10,14 +10,19 @@ use std::thread;
 use image::RgbImage;
 use pdfium_render::prelude::*;
 
+use crate::layout::{
+    segment_reading_order, split_line_into_cells, try_render_aligned_table, LayoutBox, LineCell,
+};
 use crate::ocr_engine::OcrEngine;
 use crate::pages::{clean_markdown, parse_page_selection, round2, word_count};
-use crate::types::{ConversionResult, ConvertMode, OcrError, PageResult};
+use crate::types::{ConversionResult, ConvertMode, OcrBoxOut, OcrError, PageResult};
 
 struct PdfRequest {
     raw: Vec<u8>,
     mode: ConvertMode,
     page_spec: Option<String>,
+    single_column: bool,
+    include_boxes: bool,
     reply: mpsc::Sender<Result<ConversionResult, OcrError>>,
 }
 
@@ -56,6 +61,8 @@ impl PdfEngine {
                             req.page_spec.as_deref(),
                             max_pdf_pages,
                             ocr_dpi,
+                            req.single_column,
+                            req.include_boxes,
                             &ocr_engine,
                         ),
                         None => Err(OcrError::internal("PDFium failed to initialize")),
@@ -73,6 +80,8 @@ impl PdfEngine {
         raw: Vec<u8>,
         mode: ConvertMode,
         page_spec: Option<String>,
+        single_column: bool,
+        include_boxes: bool,
     ) -> Result<ConversionResult, OcrError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
@@ -80,6 +89,8 @@ impl PdfEngine {
                 raw,
                 mode,
                 page_spec,
+                single_column,
+                include_boxes,
                 reply: reply_tx,
             })
             .map_err(|_| OcrError::internal("PDFium worker thread stopped"))?;
@@ -101,6 +112,7 @@ fn load_pdfium(lib_dir: &PathBuf) -> Result<Pdfium, OcrError> {
     Ok(Pdfium::new(bindings))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_pdf(
     pdfium: &Pdfium,
     raw: &[u8],
@@ -108,6 +120,8 @@ fn process_pdf(
     page_spec: Option<&str>,
     max_pdf_pages: usize,
     ocr_dpi: u16,
+    single_column: bool,
+    include_boxes: bool,
     ocr_engine: &OcrEngine,
 ) -> Result<ConversionResult, OcrError> {
     // 1. Load PDF from memory slice
@@ -117,13 +131,18 @@ fn process_pdf(
 
     let total_pages = doc.pages().len() as usize;
     let selected = parse_page_selection(page_spec, total_pages, max_pdf_pages);
+    let doc_title = doc
+        .metadata()
+        .get(PdfDocumentMetadataTagType::Title)
+        .map(|t| t.value().trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let mut pages_out: Vec<PageResult> = Vec::with_capacity(selected.len());
+    // 2. First pass: classify pages (native text vs scanned OCR) so we can pipeline multi-page OCR
+    let mut page_slots: Vec<Option<PageResult>> = vec![None; selected.len()];
+    let mut ocr_jobs: Vec<(usize, usize)> = Vec::new(); // (slot_idx, page_idx)
     let mut used_methods: BTreeSet<&'static str> = BTreeSet::new();
-    let mut confidences: Vec<f64> = Vec::new();
 
-    // 2. Process each selected page via native layout extraction or rasterized OCR
-    for idx in selected {
+    for (slot_idx, &idx) in selected.iter().enumerate() {
         let page = doc.pages().get(idx as u16).map_err(|e| {
             OcrError::internal(format!("Failed accessing PDF page {}: {e}", idx + 1))
         })?;
@@ -136,38 +155,129 @@ fn process_pdf(
         let needs_ocr = mode == ConvertMode::Ocr
             || (mode == ConvertMode::Auto && native_text.chars().count() < 30);
 
-        let (page_md, conf, method) = if needs_ocr {
-            let rgb = rasterize_page(&page, ocr_dpi)?;
-            let (md, c) = ocr_engine.ocr_rgb_image(&rgb)?;
-            let md = clean_markdown(&md);
-            if let Some(val) = c {
-                confidences.push(val);
-            }
-            (md, c, "ocr_pdf")
+        if needs_ocr {
+            ocr_jobs.push((slot_idx, idx));
         } else {
-            let structured = extract_structured_page_markdown(&page);
+            let structured = extract_structured_page_markdown(&page, single_column);
             let md = if structured.is_empty() {
                 clean_markdown(&native_text)
             } else {
                 clean_markdown(&structured)
             };
-            (md, None, "native_pdf")
-        };
+            used_methods.insert("native_pdf");
+            let chars = md.chars().count();
+            let words = word_count(&md);
+            page_slots[slot_idx] = Some(PageResult {
+                page: idx + 1,
+                method: "native_pdf".to_string(),
+                chars,
+                words,
+                confidence: None,
+                markdown: md,
+                boxes: None,
+            });
+        }
+    }
 
-        used_methods.insert(method);
-        let chars = page_md.chars().count();
-        let words = word_count(&page_md);
-        pages_out.push(PageResult {
-            page: idx + 1,
-            method: method.to_string(),
+    // 3. Process OCR pages: pipeline PDFium rasterization (page N+1) with ONNX inference (page N)
+    let mut confidences: Vec<f64> = Vec::new();
+    if ocr_jobs.len() >= 2 {
+        used_methods.insert("ocr_pdf");
+        let job_count = ocr_jobs.len();
+        let ocr_results = thread::scope(|scope| -> Result<Vec<(usize, PageResult)>, OcrError> {
+            let (tx, rx) = mpsc::sync_channel::<(usize, usize, RgbImage)>(2);
+            let consumer = scope.spawn(move || -> Result<Vec<(usize, PageResult)>, OcrError> {
+                let mut done = Vec::with_capacity(job_count);
+                while let Ok((slot_idx, page_idx, rgb)) = rx.recv() {
+                    let (md, conf, boxes) = ocr_engine.ocr_rgb_image(&rgb, single_column)?;
+                    let md = clean_markdown(&md);
+                    let chars = md.chars().count();
+                    let words = word_count(&md);
+                    done.push((
+                        slot_idx,
+                        PageResult {
+                            page: page_idx + 1,
+                            method: "ocr_pdf".to_string(),
+                            chars,
+                            words,
+                            confidence: conf,
+                            markdown: md,
+                            boxes: if include_boxes { Some(boxes) } else { None },
+                        },
+                    ));
+                }
+                Ok(done)
+            });
+
+            let mut raster_err: Option<OcrError> = None;
+            for &(slot_idx, page_idx) in &ocr_jobs {
+                let page = match doc.pages().get(page_idx as u16) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        raster_err = Some(OcrError::internal(format!(
+                            "Failed accessing PDF page {}: {e}",
+                            page_idx + 1
+                        )));
+                        break;
+                    }
+                };
+                match rasterize_page(&page, ocr_dpi) {
+                    Ok(rgb) => {
+                        if tx.send((slot_idx, page_idx, rgb)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        raster_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            drop(tx);
+
+            let consumer_res = consumer
+                .join()
+                .map_err(|_| OcrError::internal("PDF OCR pipeline worker panicked"))??;
+            if let Some(err) = raster_err {
+                return Err(err);
+            }
+            Ok(consumer_res)
+        })?;
+
+        for (slot_idx, pr) in ocr_results {
+            if let Some(c) = pr.confidence {
+                confidences.push(c);
+            }
+            page_slots[slot_idx] = Some(pr);
+        }
+    } else if let Some(&(slot_idx, page_idx)) = ocr_jobs.first() {
+        used_methods.insert("ocr_pdf");
+        let page = doc.pages().get(page_idx as u16).map_err(|e| {
+            OcrError::internal(format!("Failed accessing PDF page {}: {e}", page_idx + 1))
+        })?;
+        let rgb = rasterize_page(&page, ocr_dpi)?;
+        let (md, conf, boxes): (String, Option<f64>, Vec<OcrBoxOut>) =
+            ocr_engine.ocr_rgb_image(&rgb, single_column)?;
+        let md = clean_markdown(&md);
+        if let Some(c) = conf {
+            confidences.push(c);
+        }
+        let chars = md.chars().count();
+        let words = word_count(&md);
+        page_slots[slot_idx] = Some(PageResult {
+            page: page_idx + 1,
+            method: "ocr_pdf".to_string(),
             chars,
             words,
             confidence: conf,
-            markdown: page_md,
+            markdown: md,
+            boxes: if include_boxes { Some(boxes) } else { None },
         });
     }
 
-    // 3. Join pages with clean Markdown page separators
+    let pages_out: Vec<PageResult> = page_slots.into_iter().flatten().collect();
+
+    // 4. Join pages with clean Markdown page separators
     let full_md = if pages_out.len() == 1 {
         pages_out[0].markdown.clone()
     } else {
@@ -206,7 +316,7 @@ fn process_pdf(
         method: overall_method.to_string(),
         avg_confidence: avg_conf,
         detected_ext: ".pdf".to_string(),
-        title: None,
+        title: doc_title,
     })
 }
 
@@ -230,15 +340,18 @@ fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, OcrError> {
 #[derive(Debug)]
 struct TextRun {
     text: String,
-    x: f32,
-    y_top: f32, // PDF coordinates inverted so 0 is top of page
+    x1: f32,
+    x2: f32,
+    y_top: f32,
+    y_bottom: f32,
     font_size: f32,
     is_bold: bool,
 }
 
 /// Fast native PDF layout-to-Markdown reconstructor using PDFium text segments & font metrics.
-/// Emits `#`/`##`/`###` headings by relative font size, preserves paragraphs, lists, and aligned rows.
-fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
+/// Supports multi-column XY-Cut reading order, native aligned GFM tables, `#`/`##`/`###` headings,
+/// bullet lists, and paragraph grouping.
+fn extract_structured_page_markdown(page: &PdfPage<'_>, single_column: bool) -> String {
     let Ok(page_text) = page.text() else {
         return String::new();
     };
@@ -256,7 +369,9 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
         }
         let bounds = seg.bounds();
         let y_top = (page_h - bounds.top().value).max(0.0);
-        let x = bounds.left().value;
+        let y_bottom = (page_h - bounds.bottom().value).max(y_top + 1.0);
+        let x1 = bounds.left().value;
+        let x2 = bounds.right().value.max(x1 + 1.0);
 
         let mut fsize = (bounds.top().value - bounds.bottom().value).abs().max(6.0);
         let mut is_bold = false;
@@ -278,8 +393,10 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
         font_sizes.push(fsize);
         runs.push(TextRun {
             text: trimmed.to_string(),
-            x,
+            x1,
+            x2,
             y_top,
+            y_bottom,
             font_size: fsize,
             is_bold,
         });
@@ -293,34 +410,57 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
     font_sizes.sort_by(|a, b| a.total_cmp(b));
     let body_size = font_sizes[font_sizes.len() / 2].max(8.0);
 
-    // 3. Group runs into visual lines (sorted top-to-bottom, then left-to-right)
-    runs.sort_by(|a, b| {
-        a.y_top
-            .total_cmp(&b.y_top)
-            .then_with(|| a.x.total_cmp(&b.x))
-    });
+    // 3. Segment runs into reading-order column regions (unless single_column or tabular)
+    let layout_boxes: Vec<LayoutBox> = runs
+        .iter()
+        .enumerate()
+        .map(|(id, r)| LayoutBox {
+            id,
+            x1: r.x1,
+            y1: r.y_top,
+            x2: r.x2,
+            y2: r.y_bottom,
+        })
+        .collect();
+    let regions = segment_reading_order(&layout_boxes, single_column);
 
-    let mut lines: Vec<Vec<TextRun>> = Vec::new();
-    for r in runs {
-        let fits_last = if let Some(last) = lines.last() {
-            let ref_y = last[0].y_top;
-            let ref_sz = last[0].font_size;
-            (r.y_top - ref_y).abs() <= (ref_sz * 0.45).max(3.5)
-        } else {
-            false
-        };
-        if fits_last {
-            if let Some(last) = lines.last_mut() {
-                last.push(r);
+    let mut all_blocks: Vec<String> = Vec::new();
+    for region_ids in regions {
+        let mut region_runs: Vec<&TextRun> = region_ids.iter().map(|&i| &runs[i]).collect();
+        region_runs.sort_by(|a, b| {
+            a.y_top
+                .total_cmp(&b.y_top)
+                .then_with(|| a.x1.total_cmp(&b.x1))
+        });
+
+        // Group runs into visual lines
+        let mut lines: Vec<Vec<&TextRun>> = Vec::new();
+        for r in region_runs {
+            let fits_last = if let Some(last) = lines.last() {
+                let ref_y = last[0].y_top;
+                let ref_sz = last[0].font_size;
+                (r.y_top - ref_y).abs() <= (ref_sz * 0.45).max(3.5)
+            } else {
+                false
+            };
+            if fits_last {
+                if let Some(last) = lines.last_mut() {
+                    last.push(r);
+                }
+            } else {
+                lines.push(vec![r]);
             }
-        } else {
-            lines.push(vec![r]);
         }
+
+        render_region_lines(lines, body_size, &mut all_blocks);
     }
 
-    // 4. Render lines into Markdown blocks (headings, bullets, paragraphs)
-    let mut blocks: Vec<String> = Vec::new();
+    all_blocks.join("\n\n")
+}
+
+fn render_region_lines(lines: Vec<Vec<&TextRun>>, body_size: f32, blocks: &mut Vec<String>) {
     let mut cur_para: Vec<String> = Vec::new();
+    let mut table_buf: Vec<Vec<LineCell>> = Vec::new();
     let mut prev_y: Option<f32> = None;
     let mut prev_sz: f32 = body_size;
 
@@ -331,20 +471,54 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
         }
     };
 
+    let flush_table = |tbuf: &mut Vec<Vec<LineCell>>, out: &mut Vec<String>| {
+        if tbuf.is_empty() {
+            return;
+        }
+        if let Some(md_table) = try_render_aligned_table(tbuf) {
+            out.push(md_table);
+        } else {
+            for row in tbuf.iter() {
+                let text = row
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.trim().is_empty() {
+                    out.push(text);
+                }
+            }
+        }
+        tbuf.clear();
+    };
+
+    let col_gap_thresh = (body_size * 1.6).max(16.0);
+
     for mut line in lines {
-        line.sort_by(|a, b| a.x.total_cmp(&b.x));
+        line.sort_by(|a, b| a.x1.total_cmp(&b.x1));
         let y_top = line[0].y_top;
         let max_sz = line.iter().map(|r| r.font_size).fold(0.0f32, f32::max);
         let all_bold = line.iter().all(|r| r.is_bold);
 
-        // Preserve horizontal column gaps when a line has multiple spaced cells
-        let mut line_text = String::new();
-        for (i, run) in line.iter().enumerate() {
-            if i > 0 {
-                line_text.push(' ');
-            }
-            line_text.push_str(&run.text);
+        // Check if this line splits into 2+ horizontally separated table cells
+        let cell_inputs: Vec<(f32, f32, &str)> =
+            line.iter().map(|r| (r.x1, r.x2, r.text.as_str())).collect();
+        let cells = split_line_into_cells(&cell_inputs, col_gap_thresh);
+        if cells.len() >= 2 && max_sz < body_size * 1.35 {
+            flush_para(&mut cur_para, blocks);
+            table_buf.push(cells);
+            prev_y = Some(y_top);
+            prev_sz = max_sz;
+            continue;
+        } else if !table_buf.is_empty() {
+            flush_table(&mut table_buf, blocks);
         }
+
+        let line_text = line
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         let line_text = line_text.trim();
         if line_text.is_empty() {
             continue;
@@ -360,7 +534,7 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
             || line_text.starts_with("* ");
 
         if is_h1 || is_h2 || is_h3 {
-            flush_para(&mut cur_para, &mut blocks);
+            flush_para(&mut cur_para, blocks);
             let prefix = if is_h1 {
                 "# "
             } else if is_h2 {
@@ -375,7 +549,7 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
         }
 
         if is_bullet {
-            flush_para(&mut cur_para, &mut blocks);
+            flush_para(&mut cur_para, blocks);
             let stripped = line_text
                 .trim_start_matches('•')
                 .trim_start_matches('▪')
@@ -391,7 +565,7 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
         if let Some(py) = prev_y {
             let dy = y_top - py;
             if dy > (prev_sz * 1.65).max(18.0) {
-                flush_para(&mut cur_para, &mut blocks);
+                flush_para(&mut cur_para, blocks);
             }
         }
         cur_para.push(line_text.to_string());
@@ -399,6 +573,6 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>) -> String {
         prev_sz = max_sz;
     }
 
-    flush_para(&mut cur_para, &mut blocks);
-    blocks.join("\n\n")
+    flush_table(&mut table_buf, blocks);
+    flush_para(&mut cur_para, blocks);
 }

@@ -4,6 +4,16 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- **Pure-Rust 4-point rotated OCR warp (`src/ocr_engine.rs`):** Rotating-calipers `minAreaRect` + oriented DBNet quad unclipping + bilinear perspective warp (zero OpenCV), lifting 6-degree tilted scan accuracy from `0.000` to `1.000` Token-F1.
+- **Multi-column XY-Cut layout & native PDF table recovery (`src/layout.rs`, `src/pdf.rs`):** Recursive whitespace-gutter column splitting shared by PDF and OCR pipelines (`--single-column` opt-out) plus column-aligned GFM Markdown table reconstruction.
+- **Pipelined multi-page PDF OCR (`src/pdf.rs`):** Bounded 2-slot `sync_channel` overlaps PDFium page rasterization with ONNX Runtime inference on multi-page scanned PDFs.
+- **Expanded pure-Rust formats (`src/office.rs`):** Added `.odt`, `.odp`, `.eml`, and bomb-capped `.zip` archive conversion.
+- **Agent & RAG ergonomics:** Added `--frontmatter` (YAML metadata with SHA-256), `--boxes` (per-line OCR bounding boxes in JSON), batch directory mode (`squiz convert <dir> --out-dir <out> --incremental`), multi-language packs (`squiz setup --lang en|latin|cjk|cyrillic|arabic`), embedded ONNX dictionary metadata fallback, `squiz mcp` stdio JSON-RPC 2.0 server, and embeddable `src/lib.rs` (`rlib`).
+- **Reproducible synthetic benchmark suite (`benchmarks/run_bench.py`):** Zero-private-data generator and runner measuring latency, Token-F1 accuracy, and 2-column reading order.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

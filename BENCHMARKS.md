@@ -34,6 +34,29 @@ Typical Python FastAPI + PyMuPDF + RapidOCR + MarkItDown + pandas/openpyxl sidec
 - **No ONNX arena hoarding:** CPU sessions disable `arena_allocator` and `memory_pattern`, keeping warm RSS around 88 to 92 MiB across repeated runs.
 - **Idle session unloading:** After `idle_unload_secs` (default 600 seconds), ONNX sessions drop automatically so memory returns to the OS between bursts.
 
+## Synthetic 6-Tier Benchmark (`benchmarks/run_bench.py`, `v0.2.0` vs `v0.3.0`)
+
+Cold CLI invocations per file (3 runs each, ARM Cortex-A76 `aarch64`, 4 cores):
+
+| Fixture | `v0.2.0` Median | `v0.3.0` Median | `v0.2.0` Accuracy / Check | `v0.3.0` Accuracy / Check |
+| :--- | ---: | ---: | :--- | :--- |
+| `digital_single.pdf` | 11.8 ms | 12.7 ms | Pass | Pass |
+| `digital_twocol.pdf` | 11.6 ms | 12.6 ms | Reading order: **Fail** | Reading order: **Pass** (XY-Cut) |
+| `sample.docx` | 6.1 ms | 6.2 ms | Pass | Pass |
+| `sample.pptx` | 5.2 ms | 6.2 ms | Pass | Pass |
+| `sample.epub` | 5.3 ms | 5.9 ms | Pass | Pass |
+| `sample_200rows.csv` | 5.2 ms | 6.2 ms | Pass | Pass |
+| `article.html` | 5.1 ms | 6.6 ms | Pass | Pass |
+| `clean_report.png` | 1,069 ms | 2,069 ms *(cold)* | `1.000` Token-F1 | `1.000` Token-F1 |
+| `skewed_invoice.png` (6 deg tilt) | 670 ms | 2,251 ms *(cold)* | `0.000` Token-F1 | **`1.000` Token-F1** (4-point warp) |
+
+Reproduce anytime with:
+
+```bash
+python3 benchmarks/run_bench.py --bin ./target/release/squiz \
+  --lib-dir ~/.local/share/squiz/lib --models-dir ~/.local/share/squiz/models
+```
+
 ## Reproduce Locally
 
 ```bash

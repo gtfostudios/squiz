@@ -21,7 +21,12 @@ Convert a local PDF, image, Office document, e-book, HTML file, or plain text fi
 | `--json` | `false` | Emit structured JSON response instead of raw Markdown |
 | `--chunks` | `false` | Include heading-aware RAG chunks in `--json` output |
 | `--plain-text` | `false` | Include plain-text extraction in `--json` output |
-| `-o, --out <PATH>` | stdout | Write output to a file path |
+| `--boxes` | `false` | Include per-line OCR bounding boxes in `--json` output |
+| `--frontmatter` | `false` | Prepend YAML metadata frontmatter (title, format, pages, words, sha256) |
+| `--single-column` | `false` | Disable multi-column XY-Cut reading order (useful for wide receipts or tables) |
+| `-o, --out <PATH>` | stdout | Write single-file output to a file path |
+| `--out-dir <DIR>` | none | Output directory when converting a folder in batch mode |
+| `--incremental` | `false` | Skip unchanged files in batch mode using SHA-256 sidecar hashes |
 | `--lib-dir <DIR>` | config | Override shared library directory (`libonnxruntime.so`, `libpdfium.so`) |
 | `--models-dir <DIR>` | config | Override ONNX models directory |
 
@@ -51,6 +56,7 @@ Download and unpack official ONNX Runtime (`libonnxruntime.so`), PDFium (`libpdf
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--dir <DIR>` | `/opt/squiz` | Base directory (creates `lib/` and `models/` subdirectories) |
+| `--lang <LANG>` | `en` | OCR recognition language pack: `en`, `latin`, `cjk`, `cyrillic`, `arabic` |
 | `--skip-libs` | `false` | Skip downloading `libonnxruntime.so` and `libpdfium.so` |
 | `--skip-models` | `false` | Skip downloading ONNX model weights and dictionary |
 | `--dry-run` | `false` | Print planned URLs and target paths without writing files |
@@ -83,6 +89,14 @@ Query `/health` on a running `squiz serve` daemon.
 | :--- | :--- | :--- |
 | `--url <URL>` | `http://127.0.0.1:8083` | Base URL of a running daemon |
 | `--json` | `false` | Print raw JSON response |
+
+### `squiz mcp`
+
+Run a lightweight stdio JSON-RPC 2.0 MCP server exposing `convert_file`, `convert_url`, and `list_formats` to AI agents.
+
+```bash
+squiz mcp --lib-dir ~/.local/share/squiz/lib --models-dir ~/.local/share/squiz/models
+```
 
 ---
 
