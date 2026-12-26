@@ -360,6 +360,163 @@ pub fn try_render_aligned_table(rows: &[Vec<LineCell>]) -> Option<String> {
     Some(crate::office::render_markdown_table(&grid))
 }
 
+/// Join wrapped paragraph lines while repairing line-break hyphenation (`docu-` + `ment` -> `document`).
+/// Preserves real compound prefixes (`self-`, `open-`, `well-`, `multi-`, etc.) and numeric ranges.
+pub fn join_paragraph_lines(lines: &[String]) -> String {
+    const KEEP_HYPHEN_PREFIXES: &[&str] = &[
+        "anti", "auto", "co", "cross", "e", "ex", "full", "half", "high", "in", "inter", "long",
+        "low", "mid", "mini", "multi", "non", "off", "on", "open", "out", "over", "post", "pre",
+        "re", "real", "self", "semi", "short", "single", "sub", "super", "two", "ultra", "under",
+        "well", "zero",
+    ];
+
+    let mut out = String::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str(trimmed);
+            continue;
+        }
+
+        let should_dehyphenate = if out.ends_with('-') && !out.ends_with("--") {
+            let before_hyphen = &out[..out.len() - 1];
+            let last_word = before_hyphen
+                .rsplit(|c: char| !c.is_alphabetic())
+                .next()
+                .unwrap_or("");
+            let next_starts_lower = trimmed
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_lowercase())
+                .unwrap_or(false);
+            last_word.len() >= 2
+                && last_word.chars().all(|c| c.is_ascii_alphabetic())
+                && next_starts_lower
+                && !KEEP_HYPHEN_PREFIXES.contains(&last_word.to_ascii_lowercase().as_str())
+        } else {
+            false
+        };
+
+        if should_dehyphenate {
+            out.pop();
+            out.push_str(trimmed);
+        } else {
+            out.push(' ');
+            out.push_str(trimmed);
+        }
+    }
+    out
+}
+
+/// Normalize a candidate header/footer line for cross-page frequency matching
+/// (collapses whitespace and replaces digits with `#`, so `Page 1 of 12` matches `Page 2 of 12`).
+fn normalize_running_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut prev_space = true;
+    let mut prev_digit = false;
+    for ch in line.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                out.push('#');
+                prev_digit = true;
+            }
+            prev_space = false;
+        } else if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            prev_digit = false;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+            prev_digit = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Detect and strip repeated running headers and footers across multi-page documents (>= 3 pages).
+/// Any first or last block matching >= 60% of pages (and <= 120 chars) is removed.
+/// Returns the total number of stripped header/footer occurrences.
+pub fn strip_running_headers_footers(pages: &mut [String]) -> usize {
+    if pages.len() < 3 {
+        return 0;
+    }
+    let threshold = ((pages.len() as f32) * 0.6).ceil() as usize;
+    let threshold = threshold.max(3);
+
+    let mut header_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut footer_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for page in pages.iter() {
+        let blocks: Vec<&str> = page
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if blocks.is_empty() {
+            continue;
+        }
+        if let Some(first) = blocks.first() {
+            if first.len() <= 120 && !first.starts_with('|') {
+                let norm = normalize_running_line(first);
+                if !norm.is_empty() {
+                    *header_counts.entry(norm).or_insert(0) += 1;
+                }
+            }
+        }
+        if blocks.len() >= 2 {
+            if let Some(last) = blocks.last() {
+                if last.len() <= 120 && !last.starts_with('|') {
+                    let norm = normalize_running_line(last);
+                    if !norm.is_empty() {
+                        *footer_counts.entry(norm).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stripped = 0usize;
+    for page in pages.iter_mut() {
+        let mut blocks: Vec<&str> = page
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if blocks.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        if let Some(&first) = blocks.first() {
+            let norm = normalize_running_line(first);
+            if header_counts.get(&norm).copied().unwrap_or(0) >= threshold {
+                blocks.remove(0);
+                stripped += 1;
+                changed = true;
+            }
+        }
+        if let Some(&last) = blocks.last() {
+            let norm = normalize_running_line(last);
+            if footer_counts.get(&norm).copied().unwrap_or(0) >= threshold {
+                blocks.pop();
+                stripped += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            *page = blocks.join("\n\n");
+        }
+    }
+    stripped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +591,32 @@ mod tests {
         let md = try_render_aligned_table(&[r1, r2]).expect("must detect 3-col table");
         assert!(md.contains("| Region | Units | Revenue |"));
         assert!(md.contains("| APAC | 14200 | 842000 |"));
+    }
+
+    #[test]
+    fn repairs_line_wrap_hyphenation_without_breaking_compounds() {
+        let joined = join_paragraph_lines(&[
+            "Deterministic docu-".to_string(),
+            "mentation for open-".to_string(),
+            "source engines.".to_string(),
+        ]);
+        assert_eq!(
+            joined,
+            "Deterministic documentation for open- source engines."
+        );
+    }
+
+    #[test]
+    fn strips_repeated_running_headers_and_footers() {
+        let mut pages = vec![
+            "Annual Technical Report\n\nBody of page one.\n\nPage 1 of 4".to_string(),
+            "Annual Technical Report\n\nBody of page two.\n\nPage 2 of 4".to_string(),
+            "Annual Technical Report\n\nBody of page three.\n\nPage 3 of 4".to_string(),
+            "Annual Technical Report\n\nBody of page four.\n\nPage 4 of 4".to_string(),
+        ];
+        let count = strip_running_headers_footers(&mut pages);
+        assert_eq!(count, 8);
+        assert_eq!(pages[0], "Body of page one.");
+        assert_eq!(pages[3], "Body of page four.");
     }
 }

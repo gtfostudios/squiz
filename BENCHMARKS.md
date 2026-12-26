@@ -59,6 +59,17 @@ python3 benchmarks/run_bench.py --bin ./target/release/squiz \
   --lib-dir ~/.local/share/squiz/lib --models-dir ~/.local/share/squiz/models
 ```
 
+## FP32 vs. Dynamic INT8 Quantization (Honest ARM64 Receipt)
+
+We tested dynamically quantizing `rec.onnx` (`Conv` + `MatMul` + `Gemm`, `QUInt8` via `scripts/quantize_models.py`) on the Raspberry Pi 5 (ARM Cortex-A76, stock ONNX Runtime 1.31.1 CPU EP):
+
+| Model | On-Disk Size | Warm Clean PNG | Warm 6-deg Skew PNG | Warm 15-Line A4 Scan | Peak RSS (`VmHWM`) |
+| :--- | ---: | :--- | :--- | :--- | ---: |
+| **FP32 `rec.onnx` (default)** | 7.47 MiB | **541 ms** (99.3% conf) | **1,214 ms** (99.7% conf) | **7,474 ms** (180/180 words, 98.8%) | **181.4 MiB** |
+| Dynamic INT8 `rec_int8.onnx` | **1.98 MiB** | 641 ms (97.6% conf) | 1,506 ms (83.3% conf) | 9,364 ms (157/180 words, 96.4%) | 184.6 MiB |
+
+Dynamic INT8 shrinks the model file by 3.77x (useful on storage-constrained embedded devices or x86_64 AVX-512 VNNI / KleidiAI builds), but on stock ARM64 CPUs the runtime `DynamicQuantizeLinear` + `ConvInteger` overhead makes it 18% to 25% slower and hurts accuracy on tilted text. `squiz` therefore keeps FP32 as the default (`prefer_quantized = false`) and lets you opt in via `SQUIZ_QUANTIZED=1` if your CPU benefits.
+
 ## Reproduce Locally
 
 ```bash

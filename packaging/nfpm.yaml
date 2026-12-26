@@ -1,0 +1,33 @@
+name: "squiz"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "text"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5 + PDFium + Office/HTML)"
+homepage: "https://github.com/gtfostudios/squiz"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "${PKG_BIN_PATH}"
+    dst: "/usr/bin/squiz"
+    file_info:
+      mode: 0755
+  - src: "./packaging/squiz.service"
+    dst: "/lib/systemd/system/squiz.service"
+    file_info:
+      mode: 0644
+  - src: "./config/squiz.example.toml"
+    dst: "/etc/squiz/config.toml"
+    type: "config|noreplace"
+    file_info:
+      mode: 0640
+  - dst: "/opt/squiz"
+    type: "dir"
+    file_info:
+      mode: 0755
+
+scripts:
+  postinstall: "./packaging/postinstall.sh"
+  preremove: "./packaging/preremove.sh"

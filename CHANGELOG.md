@@ -4,6 +4,14 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **Line-wrap de-hyphenation (`src/layout.rs`):** Joins broken words across wrapped PDF and OCR lines (`docu-` + `ment` -> `document`) while preserving real compound prefixes (`open-source`, `well-known`, `multi-`, etc.).
+- **Cross-page running header & footer stripping (`src/layout.rs`, `src/pdf.rs`):** Automatically detects and removes repeating headers and page-number footers across multi-page PDFs (3+ pages, >= 60% frequency).
+- **Hybrid object-level PDF OCR routing (`src/pdf.rs`):** In `auto` mode, inspects PDFium page objects and triggers OCR when a sparse-text page (< 200 chars) contains a large embedded raster image (>= 25% of page area).
+- **Opt-in INT8 quantized model support (`scripts/quantize_models.py`, `SQUIZ_QUANTIZED=1`):** Loads `rec_int8.onnx` / `det_int8.onnx` when enabled (default `false` after ARM64 benchmarks proved FP32 is 18% to 25% faster and more accurate than dynamic INT8 on stock ARMv8.2-A CPUs).
+
 ## [0.3.2] - 2026-12-26
 
 ### Changed

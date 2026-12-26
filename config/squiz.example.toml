@@ -48,3 +48,6 @@ use_angle_cls = false
 
 # Automatically unload ONNX sessions from RAM after N idle seconds (0 = keep loaded forever).
 idle_unload_secs = 600
+
+# Opt-in to INT8 quantized models (`rec_int8.onnx` / `det_int8.onnx`) on VNNI/KleidiAI CPUs (default: false; FP32 is faster on stock ARM64).
+prefer_quantized = false

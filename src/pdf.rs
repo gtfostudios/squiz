@@ -11,7 +11,8 @@ use image::RgbImage;
 use pdfium_render::prelude::*;
 
 use crate::layout::{
-    segment_reading_order, split_line_into_cells, try_render_aligned_table, LayoutBox, LineCell,
+    join_paragraph_lines, segment_reading_order, split_line_into_cells,
+    strip_running_headers_footers, try_render_aligned_table, LayoutBox, LineCell,
 };
 use crate::ocr_engine::OcrEngine;
 use crate::pages::{clean_markdown, parse_page_selection, round2, word_count};
@@ -172,8 +173,10 @@ fn process_pdf(
             .map(|t| t.all().trim().to_string())
             .unwrap_or_default();
 
+        let native_len = native_text.chars().count();
         let needs_ocr = mode == ConvertMode::Ocr
-            || (mode == ConvertMode::Auto && native_text.chars().count() < 30);
+            || (mode == ConvertMode::Auto
+                && (native_len < 30 || (native_len < 200 && page_has_large_image(&page))));
 
         if needs_ocr {
             ocr_jobs.push((slot_idx, idx));
@@ -295,9 +298,21 @@ fn process_pdf(
         });
     }
 
-    let pages_out: Vec<PageResult> = page_slots.into_iter().flatten().collect();
+    let mut pages_out: Vec<PageResult> = page_slots.into_iter().flatten().collect();
 
-    // 4. Join pages with clean Markdown page separators
+    // 4. Strip repeated running headers/footers across multi-page PDFs (>= 3 pages)
+    if pages_out.len() >= 3 {
+        let mut page_mds: Vec<String> = pages_out.iter().map(|p| p.markdown.clone()).collect();
+        if strip_running_headers_footers(&mut page_mds) > 0 {
+            for (pr, new_md) in pages_out.iter_mut().zip(page_mds) {
+                pr.chars = new_md.chars().count();
+                pr.words = word_count(&new_md);
+                pr.markdown = new_md;
+            }
+        }
+    }
+
+    // 5. Join pages with clean Markdown page separators
     let full_md = if pages_out.len() == 1 {
         pages_out[0].markdown.clone()
     } else {
@@ -338,6 +353,24 @@ fn process_pdf(
         detected_ext: ".pdf".to_string(),
         title: doc_title,
     })
+}
+
+/// Returns `true` when a PDF page contains an embedded raster image covering >= 25% of page area.
+/// Used in `auto` mode so pages with a text header/footer plus a scanned image still trigger OCR.
+fn page_has_large_image(page: &PdfPage<'_>) -> bool {
+    let page_area = (page.width().value * page.height().value).max(1.0);
+    let min_area = page_area * 0.25;
+    for obj in page.objects().iter() {
+        if obj.object_type() == PdfPageObjectType::Image {
+            if let Ok(bounds) = obj.bounds() {
+                let area = bounds.width().value.abs() * bounds.height().value.abs();
+                if area >= min_area {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, OcrError> {
@@ -486,7 +519,7 @@ fn render_region_lines(lines: Vec<Vec<&TextRun>>, body_size: f32, blocks: &mut V
 
     let flush_para = |cur: &mut Vec<String>, out: &mut Vec<String>| {
         if !cur.is_empty() {
-            out.push(cur.join(" "));
+            out.push(join_paragraph_lines(cur));
             cur.clear();
         }
     };

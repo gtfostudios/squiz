@@ -54,6 +54,7 @@ pub struct OcrSectionConfig {
     pub det_limit_side: u32,
     pub use_angle_cls: bool,
     pub idle_unload_secs: u64,
+    pub prefer_quantized: bool,
 }
 
 impl Default for ServerConfig {
@@ -95,6 +96,7 @@ impl Default for OcrSectionConfig {
             det_limit_side: 960,
             use_angle_cls: false,
             idle_unload_secs: 600,
+            prefer_quantized: false,
         }
     }
 }
@@ -170,6 +172,9 @@ impl AppConfig {
         if let Some(v) = env_opt2("SQUIZ_USE_ANGLE_CLS", "OCR_USE_ANGLE_CLS") {
             fc.ocr.use_angle_cls = matches!(v.as_str(), "1" | "true" | "yes" | "on");
         }
+        if let Some(v) = env_opt2("SQUIZ_QUANTIZED", "OCR_QUANTIZED") {
+            fc.ocr.prefer_quantized = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
         if let Some(v) = env_usize_opt2("SQUIZ_IDLE_UNLOAD_SECS", "OCR_IDLE_UNLOAD_SECS") {
             fc.ocr.idle_unload_secs = v as u64;
         }
@@ -235,6 +240,7 @@ impl AppConfig {
                 det_limit_side: fc.ocr.det_limit_side.clamp(320, 2560),
                 use_angle_cls: fc.ocr.use_angle_cls,
                 idle_unload_secs: fc.ocr.idle_unload_secs,
+                prefer_quantized: fc.ocr.prefer_quantized,
             },
         })
     }
@@ -299,6 +305,9 @@ use_angle_cls = false
 
 # Automatically unload ONNX sessions from RAM after N idle seconds (0 = keep loaded forever).
 idle_unload_secs = 600
+
+# Opt-in to INT8 quantized models (`rec_int8.onnx` / `det_int8.onnx`) on VNNI/KleidiAI CPUs (default: false; FP32 is faster on stock ARM64).
+prefer_quantized = false
 "#
     .to_string()
 }

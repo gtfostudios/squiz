@@ -20,7 +20,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use crate::layout::{segment_reading_order, LayoutBox};
+use crate::layout::{join_paragraph_lines, segment_reading_order, LayoutBox};
 use crate::pages::{clean_markdown, round2, word_count};
 use crate::types::{ConversionResult, OcrBoxOut, OcrError, PageResult};
 
@@ -44,6 +44,7 @@ pub struct OcrEngineConfig {
     pub det_limit_side: u32,
     pub use_angle_cls: bool,
     pub idle_unload_secs: u64,
+    pub prefer_quantized: bool,
 }
 
 struct ScratchBuffers {
@@ -333,8 +334,18 @@ impl OcrEngine {
             Err(msg) => return Err(OcrError::internal(msg.clone())),
         };
 
-        let det_path = self.cfg.models_dir.join("det.onnx");
-        let rec_path = self.cfg.models_dir.join("rec.onnx");
+        let det_path = resolve_model_file(
+            &self.cfg.models_dir,
+            "det_int8.onnx",
+            "det.onnx",
+            self.cfg.prefer_quantized,
+        );
+        let rec_path = resolve_model_file(
+            &self.cfg.models_dir,
+            "rec_int8.onnx",
+            "rec.onnx",
+            self.cfg.prefer_quantized,
+        );
         let cls_path = self.cfg.models_dir.join("cls.onnx");
         let dict_path = self.cfg.models_dir.join("dict.txt");
 
@@ -398,6 +409,16 @@ fn build_session(env: &Environment, path: &Path) -> Result<Session, OcrError> {
         .map_err(|e| OcrError::internal(format!("ORT denormal config error: {e}")))?
         .commit_from_file(path)
         .map_err(|e| OcrError::internal(format!("Failed loading ONNX {}: {e}", path.display())))
+}
+
+fn resolve_model_file(dir: &Path, int8_name: &str, fp32_name: &str, prefer_int8: bool) -> PathBuf {
+    if prefer_int8 {
+        let q = dir.join(int8_name);
+        if q.exists() {
+            return q;
+        }
+    }
+    dir.join(fp32_name)
 }
 
 fn resolve_ort_lib(lib_dir: &Path) -> Result<PathBuf, OcrError> {
@@ -1252,7 +1273,7 @@ fn reconstruct_markdown(boxes: Vec<RecognizedBox>, single_column: bool) -> (Stri
             if let (Some(py), Some(ph)) = (prev_y, prev_h) {
                 let gap = y_top - (py + ph);
                 if gap > (ph * 0.9).max(14.0) && !current_para.is_empty() {
-                    all_paragraphs.push(current_para.join(" "));
+                    all_paragraphs.push(join_paragraph_lines(&current_para));
                     current_para.clear();
                 }
             }
@@ -1261,7 +1282,7 @@ fn reconstruct_markdown(boxes: Vec<RecognizedBox>, single_column: bool) -> (Stri
             prev_h = Some(h);
         }
         if !current_para.is_empty() {
-            all_paragraphs.push(current_para.join(" "));
+            all_paragraphs.push(join_paragraph_lines(&current_para));
         }
     }
 
