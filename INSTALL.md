@@ -33,9 +33,11 @@ For a per-user install (no root required):
 # Preview URLs and destination paths first
 squiz setup --dir ~/.local/share/squiz --dry-run
 
-# Download and unpack ONNX Runtime, PDFium, and PP-OCRv4/v5 models
+# Download and verify pinned ONNX Runtime (1.31.1), PDFium (chromium/8230), and PP-OCRv4/v5 models
 squiz setup --dir ~/.local/share/squiz
 ```
+
+Pinned downloads (`libonnxruntime.so`, `libpdfium.so`, `det.onnx`, `cls.onnx`, and English `rec.onnx` / `dict.txt`) are verified against compiled SHA-256 digests before extraction. Non-English language packs require `--allow-unverified` until their digests are pinned.
 
 When `/opt/squiz` does not exist, `squiz` automatically checks `~/.local/share/squiz/{lib,models}` (or `$XDG_DATA_HOME/squiz`).
 
@@ -74,6 +76,7 @@ Configuration precedence (highest wins):
 | `SQUIZ_DPI` | `220` | Rasterization DPI for scanned PDF pages (72 to 600) |
 | `SQUIZ_DET_LIMIT_SIDE` | `960` | Longest side limit in px for text detection (320 to 2560) |
 | `SQUIZ_USE_ANGLE_CLS` | `false` | Enable optional 180-degree textline orientation classifier (`cls.onnx`) |
+| `SQUIZ_QUANTIZED` | `false` | Opt in to dynamic INT8 `rec_int8.onnx` / `det_int8.onnx` models when present (FP32 stays default on ARM64) |
 | `SQUIZ_IDLE_UNLOAD_SECS` | `600` | Idle seconds before unloading ONNX sessions from RAM (`0` disables unloading) |
 
 ## 5. Systemd Daemon Setup

@@ -4,6 +4,15 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-28
+
+### Added
+- **Expanded reproducible benchmark suite (`benchmarks/run_bench.py`):** Added native PDF table check, 5-page RGB scanned PDF (`--mode ocr`), A4 15-line scan, multipart `.eml` with CSV attachment, spec-valid OOXML/EPUB generators, 30-file mixed batch (`-j 4` + `--incremental`), `/usr/bin/time -v` MaxRSS and CPU time reporting, `--compare-markitdown`, and `--json-out`.
+
+### Changed
+- **Documentation reconciliation (`README.md`, `BENCHMARKS.md`, `INSTALL.md`, `TODO.md`):** Updated all docs to `v0.4.5` with fresh ARM Cortex-A76 numbers (`11.8 MiB` binary, `10.2 MiB` idle daemon RSS, `424 ms` warm PNG OCR, `9.3 ms` 30-file parallel batch, head-to-head cold-CLI comparison vs `MarkItDown 0.1.10`), documented the XY-Cut wide-gutter table trade-off (`--single-column`), and documented pinned `setup` versions plus `SQUIZ_QUANTIZED`.
+- **Refreshed Linux packages (`dist/`):** Rebuilt `v0.4.5` `arm64` `.deb` and `.rpm` packages via `nfpm` with `/etc/squiz/config.toml` at mode `0644`.
+
 ## [0.4.4] - 2026-12-28
 
 ### Added

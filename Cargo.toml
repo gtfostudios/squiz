@@ -1,6 +1,6 @@
 [package]
 name = "squiz"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 rust-version = "1.82"
 description = "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5 + PDFium + Office/HTML)"
