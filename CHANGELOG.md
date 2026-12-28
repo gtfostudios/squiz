@@ -4,6 +4,15 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-28
+
+### Added
+- **End-to-end integration test suite (`tests/integration.rs`):** Exercises `/health`, `/formats`, `/convert` (multipart + JSON base64 across DOCX, ODT, ODP, PPTX, EPUB, multipart EML with CSV attachment, nested ZIP traversal sanitization), HTTP error contracts (`400`/`413`/`415`), `/convert-url` SSRF defenses, and `squiz mcp` stdio JSON-RPC round-trips.
+- **Extra unit tests:** Added tests for pure-Rust bilinear warp rectification (`src/ocr_engine/warp.rs`) and CTC greedy repeat/blank collapsing (`src/ocr_engine/recognize.rs`).
+
+### Changed
+- **Modularized codebase:** Split `src/ocr_engine.rs` into `src/ocr_engine/{mod,geometry,warp,detect,recognize}.rs`, split `src/cli.rs` into `src/cli/{mod,convert,setup,selftest}.rs`, and extracted the HTTP router into `src/server.rs` (exported via `squiz::server::build_router`), leaving `src/main.rs` lean.
+
 ## [0.4.2] - 2026-12-28
 
 ### Added

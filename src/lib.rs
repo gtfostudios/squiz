@@ -10,6 +10,7 @@ pub mod ocr_engine;
 pub mod office;
 pub mod pages;
 pub mod pdf;
+pub mod server;
 pub mod types;
 
 use sha2::{Digest, Sha256};

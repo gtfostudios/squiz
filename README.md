@@ -4,7 +4,7 @@ A standalone, privacy-first Rust OCR and document-to-Markdown engine. Point `squ
 
 Named after the Australian slang *"have a squiz"* (take a close look).
 
-**Current status:** Pre-1.0 (`v0.4.2`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.4.3`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Commands & API](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -133,7 +133,7 @@ See [COMMANDS.md](COMMANDS.md) for all CLI flags and HTTP endpoints, and [INSTAL
 
 | Suite | Command | Coverage |
 | :--- | :--- | :--- |
-| Rust unit tests | `cargo test` | TOML config round-trip, page range parser, Markdown normalization, arch setup plans, SSRF IPv4/IPv6/bogon filter |
+| Rust unit & integration tests | `cargo test` | 23 tests: config, layout, hyphenation, headers/footers, geometry, warp, CTC decode, MIME sniffing, multipart EML, YAML escaping, SSRF, HTTP routes, and stdio MCP |
 | Built-in CLI fixtures | `squiz selftest` | Deterministic HTML, CSV, and plain-text conversion (plus any private docs in gitignored `local-tests/`) |
 | Strict Clippy & format | `cargo fmt --check && cargo clippy --all-targets -- -D warnings` | Zero compiler or lint warnings |
 
@@ -143,6 +143,6 @@ To test against your own real PDFs, receipts, or scans without risking committin
 
 ## Help Us Test & License
 
-`squiz` is pre-1.0 (`v0.4.2`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
+`squiz` is pre-1.0 (`v0.4.3`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
 
 For security reports, see [SECURITY.md](SECURITY.md). Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

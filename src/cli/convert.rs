@@ -1,0 +1,295 @@
+//! Single-file and directory batch conversion CLI handlers.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::config::AppConfig;
+use crate::ocr_engine::OcrEngine;
+use crate::pages::word_count;
+use crate::pdf::PdfEngine;
+use crate::types::ConvertMode;
+use crate::{build_response, format_yaml_frontmatter, run_conversion, sha256_hex};
+
+#[derive(Debug, Clone)]
+pub struct ConvertCliOpts {
+    pub mode_raw: String,
+    pub pages: Option<String>,
+    pub as_json: bool,
+    pub include_chunks: bool,
+    pub include_plain_text: bool,
+    pub include_boxes: bool,
+    pub frontmatter: bool,
+    pub single_column: bool,
+    pub out_path: Option<PathBuf>,
+    pub out_dir: Option<PathBuf>,
+    pub incremental: bool,
+}
+
+pub fn run_convert_cli(
+    cfg: &AppConfig,
+    target: &Path,
+    opts: &ConvertCliOpts,
+) -> Result<(), String> {
+    if target.is_dir() {
+        return run_batch_convert_dir(cfg, target, opts);
+    }
+
+    let started = Instant::now();
+    let raw =
+        std::fs::read(target).map_err(|e| format!("Failed reading {}: {e}", target.display()))?;
+    let filename = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document.bin")
+        .to_string();
+    let mode = ConvertMode::parse(&opts.mode_raw);
+
+    let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
+    let pdf = Arc::new(PdfEngine::spawn(
+        cfg.ocr_cfg.lib_dir.clone(),
+        cfg.max_pdf_pages,
+        cfg.ocr_dpi,
+        Arc::clone(&ocr),
+    ));
+
+    let input_len = raw.len();
+    let sha = sha256_hex(&raw);
+    let res = run_conversion(
+        raw,
+        &filename,
+        None,
+        mode,
+        opts.pages.clone(),
+        None,
+        cfg.max_file_bytes,
+        opts.single_column,
+        opts.include_boxes,
+        &ocr,
+        &pdf,
+    )
+    .map_err(|e| e.detail)?;
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let payload = if opts.as_json {
+        let resp = build_response(
+            None,
+            filename,
+            input_len,
+            Some(sha),
+            res,
+            latency_ms,
+            true,
+            opts.include_chunks,
+            opts.include_plain_text,
+            1200,
+        );
+        serde_json::to_string_pretty(&resp).map_err(|e| format!("JSON serialize error: {e}"))?
+    } else if opts.frontmatter {
+        let words = word_count(&res.markdown);
+        let fm = format_yaml_frontmatter(
+            &filename,
+            &res.detected_ext,
+            &res.method,
+            res.processed_pages,
+            words,
+            res.title.as_deref(),
+            Some(&sha),
+        );
+        format!("{fm}\n\n{}", res.markdown)
+    } else {
+        res.markdown
+    };
+
+    if let Some(dest) = opts.out_path.as_deref() {
+        std::fs::write(dest, &payload)
+            .map_err(|e| format!("Failed writing {}: {e}", dest.display()))?;
+        eprintln!(
+            "Converted {} -> {} ({} ms)",
+            target.display(),
+            dest.display(),
+            latency_ms
+        );
+    } else {
+        println!("{payload}");
+    }
+    Ok(())
+}
+
+fn run_batch_convert_dir(
+    cfg: &AppConfig,
+    src_dir: &Path,
+    opts: &ConvertCliOpts,
+) -> Result<(), String> {
+    let out_dir = opts
+        .out_dir
+        .clone()
+        .or_else(|| opts.out_path.clone())
+        .ok_or_else(|| {
+            "Batch directory conversion requires `--out-dir <DIR>` (or `-o <DIR>`).".to_string()
+        })?;
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
+
+    let out_canon = std::fs::canonicalize(&out_dir).ok();
+    let mut files = Vec::new();
+    collect_files_recursive(src_dir, out_canon.as_deref(), &mut files)?;
+    files.sort();
+
+    let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
+    let pdf = Arc::new(PdfEngine::spawn(
+        cfg.ocr_cfg.lib_dir.clone(),
+        cfg.max_pdf_pages,
+        cfg.ocr_dpi,
+        Arc::clone(&ocr),
+    ));
+    let mode = ConvertMode::parse(&opts.mode_raw);
+
+    let batch_start = Instant::now();
+    let mut converted = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    for path in files {
+        let rel = path.strip_prefix(src_dir).unwrap_or(&path);
+        let ext_out = if opts.as_json { "json" } else { "md" };
+        let mut dest = out_dir.join(rel);
+        let stem = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output")
+            .to_string();
+        dest.set_file_name(format!("{stem}.{ext_out}"));
+
+        let raw = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("  [FAIL] {}: {e}", rel.display());
+                failed += 1;
+                continue;
+            }
+        };
+        let sha = sha256_hex(&raw);
+        let hash_path = dest.with_extension(format!("{ext_out}.sha256"));
+        if opts.incremental
+            && dest.is_file()
+            && std::fs::read_to_string(&hash_path)
+                .map(|s| s.trim() == sha)
+                .unwrap_or(false)
+        {
+            skipped += 1;
+            continue;
+        }
+
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("document.bin")
+            .to_string();
+        let input_len = raw.len();
+        let t0 = Instant::now();
+        match run_conversion(
+            raw,
+            &filename,
+            None,
+            mode,
+            opts.pages.clone(),
+            None,
+            cfg.max_file_bytes,
+            opts.single_column,
+            opts.include_boxes,
+            &ocr,
+            &pdf,
+        ) {
+            Ok(res) => {
+                let dt = t0.elapsed().as_millis() as u64;
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let payload = if opts.as_json {
+                    let resp = build_response(
+                        None,
+                        filename,
+                        input_len,
+                        Some(sha.clone()),
+                        res,
+                        dt,
+                        true,
+                        opts.include_chunks,
+                        opts.include_plain_text,
+                        1200,
+                    );
+                    serde_json::to_string_pretty(&resp).unwrap_or_default()
+                } else if opts.frontmatter {
+                    let words = word_count(&res.markdown);
+                    let fm = format_yaml_frontmatter(
+                        &filename,
+                        &res.detected_ext,
+                        &res.method,
+                        res.processed_pages,
+                        words,
+                        res.title.as_deref(),
+                        Some(&sha),
+                    );
+                    format!("{fm}\n\n{}", res.markdown)
+                } else {
+                    res.markdown
+                };
+                if let Err(e) = std::fs::write(&dest, payload) {
+                    eprintln!("  [FAIL] {}: write error: {e}", rel.display());
+                    failed += 1;
+                    continue;
+                }
+                if opts.incremental {
+                    let _ = std::fs::write(&hash_path, &sha);
+                }
+                converted += 1;
+            }
+            Err(e) => {
+                eprintln!("  [FAIL] {}: {}", rel.display(), e.detail);
+                failed += 1;
+            }
+        }
+    }
+
+    eprintln!(
+        "Batch complete: {} converted, {} skipped (cached), {} failed in {} ms",
+        converted,
+        skipped,
+        failed,
+        batch_start.elapsed().as_millis()
+    );
+    if failed > 0 {
+        Err(format!("{failed} file(s) failed in batch conversion"))
+    } else {
+        Ok(())
+    }
+}
+
+fn collect_files_recursive(
+    dir: &Path,
+    exclude_dir: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if let Some(ex) = exclude_dir {
+        if std::fs::canonicalize(dir).ok().as_deref() == Some(ex) {
+            return Ok(());
+        }
+    }
+    for entry_res in
+        std::fs::read_dir(dir).map_err(|e| format!("Failed reading {}: {e}", dir.display()))?
+    {
+        let entry = entry_res.map_err(|e| format!("Dir entry error: {e}"))?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files_recursive(&path, exclude_dir, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
