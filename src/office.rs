@@ -4,6 +4,7 @@
 use std::io::Cursor;
 
 use calamine::{open_workbook_auto_from_rs, Data, Reader};
+use mail_parser::{Address, MessageParser, MimeHeaders};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use sqwsh::zip_mem::{read_zip_entry_bounded, read_zip_matching_bounded, ZipMemLimits};
@@ -20,7 +21,7 @@ pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<ConversionResult, O
         ".xlsx" | ".xls" | ".ods" => parse_spreadsheet(raw)?,
         ".pptx" => parse_pptx(raw)?,
         ".epub" => parse_epub(raw)?,
-        ".eml" => parse_eml(raw),
+        ".eml" => parse_eml(raw)?,
         ".zip" => parse_zip_archive(raw)?,
         ".csv" => parse_delimited(raw, b',')?,
         ".tsv" => parse_delimited(raw, b'\t')?,
@@ -615,62 +616,188 @@ fn parse_odp(raw: &[u8]) -> Result<String, OcrError> {
     Ok(slides.join("\n\n---\n\n"))
 }
 
-/// Lightweight RFC 5322 `.eml` email-to-Markdown parser (headers + plain/HTML body).
-fn parse_eml(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let normalized = text.replace("\r\n", "\n");
-    let (header_block, body_raw) = normalized
-        .split_once("\n\n")
-        .unwrap_or((normalized.as_str(), ""));
+/// Full RFC 5322 / 2045 / 2047 / 2231 `.eml` parser backed by `mail-parser`.
+/// Supports multipart/mixed + multipart/alternative, RFC 2047 encoded headers,
+/// quoted-printable/base64 decoding, calendar `.ics` invites, and bounded attachment conversion.
+fn parse_eml(raw: &[u8]) -> Result<String, OcrError> {
+    const MAX_ATTACHMENTS: usize = 16;
+    const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+    const MAX_ICS_BYTES: usize = 256 * 1024;
 
-    let mut subject = String::new();
-    let mut from = String::new();
-    let mut to = String::new();
-    let mut date = String::new();
-    let mut content_type = String::new();
-
-    for line in header_block.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            match kl.as_str() {
-                "subject" => subject = val.to_string(),
-                "from" => from = val.to_string(),
-                "to" => to = val.to_string(),
-                "date" => date = val.to_string(),
-                "content-type" => content_type = val.to_ascii_lowercase(),
-                _ => {}
-            }
-        }
-    }
+    let message = MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| OcrError::bad_request("Malformed RFC 5322 email"))?;
 
     let mut out = Vec::new();
-    if !subject.is_empty() {
+
+    // 1. Headers
+    if let Some(subject) = message.subject().map(str::trim).filter(|s| !s.is_empty()) {
         out.push(format!("# {subject}"));
     }
+
     let mut meta = Vec::new();
-    if !from.is_empty() {
+    if let Some(from) = format_address_list(message.from()) {
         meta.push(format!("- **From:** {from}"));
     }
-    if !to.is_empty() {
+    if let Some(to) = format_address_list(message.to()) {
         meta.push(format!("- **To:** {to}"));
     }
-    if !date.is_empty() {
-        meta.push(format!("- **Date:** {date}"));
+    if let Some(cc) = format_address_list(message.cc()) {
+        meta.push(format!("- **Cc:** {cc}"));
+    }
+    if let Some(dt) = message.date() {
+        meta.push(format!("- **Date:** {}", dt.to_rfc3339()));
     }
     if !meta.is_empty() {
         out.push(meta.join("\n"));
     }
 
-    let body = if content_type.contains("text/html") {
-        convert_html_bytes(body_raw.as_bytes(), None).0
+    // 2. Primary body (prefer decoded text/plain; fall back to HTML converted to Markdown)
+    let body = if let Some(txt) = message.body_text(0) {
+        let t = txt.trim();
+        if !t.is_empty() {
+            t.to_string()
+        } else if let Some(html) = message.body_html(0) {
+            convert_html_bytes(html.as_bytes(), None).0
+        } else {
+            String::new()
+        }
+    } else if let Some(html) = message.body_html(0) {
+        convert_html_bytes(html.as_bytes(), None).0
     } else {
-        body_raw.trim().to_string()
+        String::new()
     };
     if !body.is_empty() {
         out.push(body);
     }
-    out.join("\n\n")
+
+    // 3. Attachments & calendar invites (bounded by count and size; zero base64 round-trip)
+    let mut binary_summary = Vec::new();
+    for part in message.attachments().take(MAX_ATTACHMENTS) {
+        let bytes = part.contents();
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+            continue;
+        }
+        let ct = part.content_type();
+        let mime_str = match ct {
+            Some(c) => match c.subtype() {
+                Some(sub) => format!("{}/{sub}", c.ctype()).to_ascii_lowercase(),
+                None => c.ctype().to_ascii_lowercase(),
+            },
+            None => gander_mime::sniff_mime(bytes).to_string(),
+        };
+
+        if mime_str == "text/calendar" && bytes.len() <= MAX_ICS_BYTES {
+            let ics = String::from_utf8_lossy(bytes).trim().to_string();
+            if !ics.is_empty() {
+                out.push(format!("## Calendar Invite\n\n```ics\n{ics}\n```"));
+            }
+            continue;
+        }
+
+        let raw_name = part.attachment_name().unwrap_or("attachment");
+        let safe_name = sanitize_archive_heading(raw_name);
+        let lower_ext = std::path::Path::new(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+
+        let effective_ext = if !lower_ext.is_empty() && lower_ext != ".bin" {
+            lower_ext
+        } else {
+            let sniffed = gander_mime::sniff_info(bytes);
+            if sniffed.extension.is_empty() {
+                String::new()
+            } else {
+                format!(".{}", sniffed.extension)
+            }
+        };
+
+        let converted = convert_embedded_entry(&effective_ext, &mime_str, bytes);
+        match converted {
+            Some(Ok(md)) => {
+                let cleaned = clean_markdown(&md);
+                if !cleaned.is_empty() {
+                    out.push(format!("## Attachment: {safe_name}\n\n{cleaned}"));
+                }
+            }
+            Some(Err(err)) => {
+                let note = err.detail.replace("-->", "").replace(['\r', '\n'], " ");
+                out.push(format!(
+                    "## Attachment: {safe_name}\n\n<!-- Skipped {safe_name}: {note} -->"
+                ));
+            }
+            None => {
+                binary_summary.push(format!(
+                    "- `{safe_name}` ({mime_str}, {} bytes)",
+                    bytes.len()
+                ));
+            }
+        }
+    }
+
+    if !binary_summary.is_empty() {
+        out.push(format!("## Attachments\n\n{}", binary_summary.join("\n")));
+    }
+
+    Ok(out.join("\n\n"))
+}
+
+fn format_address_list(addr: Option<&Address<'_>>) -> Option<String> {
+    let list = addr?.as_list()?;
+    let formatted: Vec<String> = list
+        .iter()
+        .filter_map(|a| {
+            let email = a.address()?.trim();
+            if email.is_empty() {
+                return None;
+            }
+            match a.name().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) => Some(format!("{name} <{email}>")),
+                None => Some(email.to_string()),
+            }
+        })
+        .collect();
+    if formatted.is_empty() {
+        None
+    } else {
+        Some(formatted.join(", "))
+    }
+}
+
+fn convert_embedded_entry(ext: &str, mime: &str, bytes: &[u8]) -> Option<Result<String, OcrError>> {
+    if ext == ".html" || ext == ".htm" || ext == ".xhtml" || mime == "text/html" {
+        return Some(Ok(convert_html_bytes(bytes, None).0));
+    }
+    if ext == ".docx" {
+        return Some(parse_docx(bytes));
+    }
+    if ext == ".odt" {
+        return Some(parse_odt(bytes));
+    }
+    if ext == ".odp" {
+        return Some(parse_odp(bytes));
+    }
+    if ext == ".pptx" {
+        return Some(parse_pptx(bytes));
+    }
+    if ext == ".xlsx" || ext == ".xls" || ext == ".ods" {
+        return Some(parse_spreadsheet(bytes));
+    }
+    if ext == ".csv" || mime == "text/csv" {
+        return Some(parse_delimited(bytes, b','));
+    }
+    if ext == ".tsv" || mime == "text/tab-separated-values" {
+        return Some(parse_delimited(bytes, b'\t'));
+    }
+    if ext == ".rtf" {
+        return Some(Ok(parse_rtf(bytes)));
+    }
+    if ext == ".md" || ext == ".txt" || ext == ".json" || ext == ".log" || mime == "text/plain" {
+        return Some(Ok(String::from_utf8_lossy(bytes).trim().to_string()));
+    }
+    None
 }
 
 /// Sanitize an untrusted archive entry name before emitting it in Markdown headings.
@@ -744,7 +871,7 @@ fn parse_zip_archive(raw: &[u8]) -> Result<String, OcrError> {
             } else if lower.ends_with(".tsv") {
                 parse_delimited(&bytes, b'\t')
             } else if lower.ends_with(".eml") {
-                Ok(parse_eml(&bytes))
+                parse_eml(&bytes)
             } else {
                 Ok(String::from_utf8_lossy(&bytes).trim().to_string())
             };
@@ -772,11 +899,57 @@ mod tests {
 
     #[test]
     fn parses_eml_headers_and_body() {
-        let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Weekly Sync\r\nDate: Fri, 26 Dec 2026 08:00:00 +0000\r\n\r\nHello team,\r\nAll benchmarks passed.";
-        let md = parse_eml(raw);
+        let raw = b"From: Alice <alice@example.com>\r\nTo: bob@example.com\r\nSubject: Weekly Sync\r\nDate: Fri, 26 Dec 2026 08:00:00 +0000\r\n\r\nHello team,\r\nAll benchmarks passed.";
+        let md = parse_eml(raw).expect("valid plain eml");
         assert!(md.contains("# Weekly Sync"));
-        assert!(md.contains("alice@example.com"));
+        assert!(md.contains("Alice <alice@example.com>"));
         assert!(md.contains("All benchmarks passed."));
+    }
+
+    #[test]
+    fn parses_multipart_eml_rfc2047_qp_html_and_csv_attachment() {
+        use base64::Engine as _;
+        let html_b64 = base64::engine::general_purpose::STANDARD
+            .encode("<p>HTML <strong>fallback</strong> body</p>");
+        let csv_b64 = base64::engine::general_purpose::STANDARD
+            .encode("region,units\nAPAC,14200\nEMEA,11950\n");
+        let subject_b64 =
+            base64::engine::general_purpose::STANDARD.encode("Quarterly Report — Summary");
+        let raw = format!(
+            "From: Ops <ops@example.com>\r\n\
+To: team@example.com\r\n\
+Subject: =?UTF-8?B?{subject_b64}?=\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"mix\"\r\n\
+\r\n\
+--mix\r\n\
+Content-Type: multipart/alternative; boundary=\"alt\"\r\n\
+\r\n\
+--alt\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\
+\r\n\
+Caf=C3=A9 sales are up 12%.\r\n\
+--alt\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{html_b64}\r\n\
+--alt--\r\n\
+--mix\r\n\
+Content-Type: text/csv; name=\"sales.csv\"\r\n\
+Content-Disposition: attachment; filename=\"sales.csv\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{csv_b64}\r\n\
+--mix--\r\n"
+        );
+        let md = parse_eml(raw.as_bytes()).expect("valid multipart eml");
+        assert!(md.contains("# Quarterly Report — Summary"), "md={md}");
+        assert!(md.contains("Café sales are up 12%."), "md={md}");
+        assert!(md.contains("## Attachment: sales.csv"), "md={md}");
+        assert!(md.contains("| region | units |"), "md={md}");
+        assert!(md.contains("| APAC | 14200 |"), "md={md}");
     }
 
     #[test]

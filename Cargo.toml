@@ -1,6 +1,6 @@
 [package]
 name = "squiz"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 rust-version = "1.82"
 description = "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5 + PDFium + Office/HTML)"
@@ -27,8 +27,10 @@ csv = "1.3"
 fast_image_resize = { version = "5", features = ["image"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3"
+gander-mime = { git = "https://github.com/gtfostudios/gander-mime.git", tag = "v0.4.0", default-features = false, features = ["sniff"] }
 htmd = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "bmp", "gif"] }
+mail-parser = "0.11"
 mime_guess = "2"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 pdfium-render = "0.8"

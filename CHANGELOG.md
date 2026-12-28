@@ -4,6 +4,12 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-28
+
+### Added
+- **Full RFC 5322/MIME email parsing (`mail-parser`, `src/office.rs`):** Replaces the naive line-splitting `.eml` parser with real `multipart/mixed` and `multipart/alternative` support, RFC 2047 encoded headers, quoted-printable and base64 decoding, calendar `.ics` invites, and bounded conversion of supported document/text/CSV/HTML attachments (up to 16 parts, 10 MiB each, zero base64 round-trip).
+- **Hardened MIME & container sniffing (`gander-mime v0.4.0`, `src/pages.rs`):** Replaces the hand-rolled magic-byte ladder with `gander-mime`'s O(1) jump-table sniffer and bounded ZIP local-header peeker so extensionless `.docx`/`.xlsx`/`.pptx`/`.odt`/`.ods`/`.odp`/`.epub` uploads resolve accurately instead of defaulting to generic `.zip`.
+
 ## [0.4.1] - 2026-12-28
 
 ### Fixed

@@ -90,33 +90,49 @@ pub fn detect_extension(filename: &str, content_type: Option<&str>, raw: &[u8]) 
         }
     }
 
-    // Magic-byte sniffing for extensionless uploads and `.bin` payloads
-    if raw.len() >= 4 && &raw[..4] == b"%PDF" {
-        return ".pdf".to_string();
+    // Hardened O(1) magic-byte & container-header sniffing via `gander-mime`
+    let sniffed = gander_mime::sniff_info(raw);
+    match sniffed.mime {
+        "application/pdf" => return ".pdf".to_string(),
+        "image/png" => return ".png".to_string(),
+        "image/jpeg" => return ".jpg".to_string(),
+        "image/webp" => return ".webp".to_string(),
+        "image/tiff" => return ".tiff".to_string(),
+        "image/gif" => return ".gif".to_string(),
+        "image/bmp" => return ".bmp".to_string(),
+        "application/rtf" | "text/rtf" => return ".rtf".to_string(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            return ".docx".to_string()
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
+            return ".xlsx".to_string()
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            return ".pptx".to_string()
+        }
+        "application/vnd.oasis.opendocument.text" => return ".odt".to_string(),
+        "application/vnd.oasis.opendocument.spreadsheet" => return ".ods".to_string(),
+        "application/vnd.oasis.opendocument.presentation" => return ".odp".to_string(),
+        "application/epub+zip" => return ".epub".to_string(),
+        "application/zip" => return ".zip".to_string(),
+        "text/html" | "application/xhtml+xml" => return ".html".to_string(),
+        "application/json" => return ".json".to_string(),
+        "application/xml" | "text/xml" => return ".xml".to_string(),
+        "message/rfc822" => return ".eml".to_string(),
+        _ => {
+            if !matches!(
+                sniffed.mime,
+                "application/octet-stream" | "text/plain" | "application/x-empty"
+            ) && !sniffed.extension.is_empty()
+            {
+                return format!(".{}", sniffed.extension);
+            }
+        }
     }
-    if raw.len() >= 8 && &raw[..8] == b"\x89PNG\r\n\x1a\n" {
-        return ".png".to_string();
-    }
-    if raw.len() >= 3 && &raw[..3] == b"\xff\xd8\xff" {
-        return ".jpg".to_string();
-    }
-    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
-        return ".webp".to_string();
-    }
-    if raw.len() >= 4 && (&raw[..4] == b"II*\x00" || &raw[..4] == b"MM\x00*") {
-        return ".tiff".to_string();
-    }
-    if raw.len() >= 6 && (&raw[..6] == b"GIF87a" || &raw[..6] == b"GIF89a") {
-        return ".gif".to_string();
-    }
-    if raw.len() >= 2 && &raw[..2] == b"BM" {
-        return ".bmp".to_string();
-    }
+
+    // Legacy RTF prefix guard in case raw bytes start with `{\rtf`
     if raw.len() >= 5 && &raw[..5] == b"{\\rtf" {
         return ".rtf".to_string();
-    }
-    if raw.len() >= 4 && &raw[..4] == b"PK\x03\x04" {
-        return ".zip".to_string();
     }
 
     if let Some(ct_raw) = content_type {
@@ -186,5 +202,34 @@ mod tests {
     #[test]
     fn test_clean_markdown() {
         assert_eq!(clean_markdown("a\r\n\r\n\r\nb\n"), "a\n\nb");
+    }
+
+    #[test]
+    fn detects_extensionless_formats_via_gander_mime() {
+        assert_eq!(detect_extension("upload", None, b"%PDF-1.7\n"), ".pdf");
+        assert_eq!(
+            detect_extension("blob.bin", None, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            ".png"
+        );
+        assert_eq!(
+            detect_extension("page", None, b"<!DOCTYPE html><html><body>hi</body></html>"),
+            ".html"
+        );
+        assert_eq!(
+            detect_extension("archive", None, b"PK\x03\x04\x14\x00\x00\x00\x00\x00"),
+            ".zip"
+        );
+
+        // Synthetic local ZIP header advertising `word/document.xml` -> DOCX
+        let name = b"word/document.xml";
+        let mut docx = Vec::new();
+        docx.extend_from_slice(b"PK\x03\x04");
+        docx.extend_from_slice(&[
+            20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        docx.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        docx.extend_from_slice(&0u16.to_le_bytes());
+        docx.extend_from_slice(name);
+        assert_eq!(detect_extension("unnamed.bin", None, &docx), ".docx");
     }
 }

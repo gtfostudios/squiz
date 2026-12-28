@@ -4,7 +4,7 @@ A standalone, privacy-first Rust OCR and document-to-Markdown engine. Point `squ
 
 Named after the Australian slang *"have a squiz"* (take a close look).
 
-**Current status:** Pre-1.0 (`v0.4.1`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.4.2`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Commands & API](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -123,7 +123,7 @@ See [COMMANDS.md](COMMANDS.md) for all CLI flags and HTTP endpoints, and [INSTAL
 
 - **PDF (`.pdf`):** Native text extraction with XY-Cut multi-column reading order, aligned GFM table recovery, line-wrap de-hyphenation, cross-page running header/footer stripping, and hybrid object-level image OCR (triggers OCR when sparse-text pages contain large embedded raster images) via `pdfium-render`, plus pipelined multi-page OCR fallback (`--mode auto | fast | ocr`).
 - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tiff`, `.tif`, `.bmp`, `.gif`):** EXIF-aware decoding, multi-frame GIF support (up to 30 frames), pure-Rust rotating-calipers `minAreaRect` + 4-point bilinear warp for tilted scans, PP-OCRv4 DBNet detection, optional 180-degree angle classification, and multi-language PP-OCRv5 recognition (`--lang en|latin|cjk|cyrillic|arabic`).
-- **Office, Email, E-books, and Archives (`.docx`, `.odt`, `.odp`, `.xlsx`, `.xls`, `.ods`, `.pptx`, `.epub`, `.eml`, `.zip`, `.csv`, `.tsv`, `.rtf`):** Pure-Rust parsers (`calamine`, `quick-xml`, `csv`) backed by [`sqwsh`](https://github.com/gtfostudios/sqwsh)'s ZIP-bomb-bounded archive reader.
+- **Office, Email, E-books, and Archives (`.docx`, `.odt`, `.odp`, `.xlsx`, `.xls`, `.ods`, `.pptx`, `.epub`, `.eml`, `.zip`, `.csv`, `.tsv`, `.rtf`):** Pure-Rust parsers (`calamine`, `quick-xml`, `csv`, `mail-parser` for multipart RFC 5322/2047 `.eml` with bounded attachment extraction) backed by [`sqwsh`](https://github.com/gtfostudios/sqwsh)'s ZIP-bomb-bounded archive reader and [`gander-mime`](https://github.com/gtfostudios/gander-mime) container sniffing.
 - **Web and Text (`.html`, `.htm`, `.xhtml`, `.txt`, `.md`, `.json`, `.xml`, `.yaml`, `.yml`, `.ini`, `.cfg`, `.log`):** Boilerplate-stripped HTML conversion (`scraper` + `htmd`) and Markdown normalization, TOC extraction, plain-text extraction, and RAG chunking via [`scribbly-md`](https://github.com/gtfostudios/scribbly-md).
 - **Agent & Library Integrations:** Embeddable Rust `rlib` crate (`src/lib.rs`), stdio JSON-RPC 2.0 MCP server (`squiz mcp`), YAML frontmatter (`--frontmatter`), per-line OCR bounding boxes (`--boxes`), and SSRF-hardened URL fetching (`POST /convert-url`).
 
@@ -143,6 +143,6 @@ To test against your own real PDFs, receipts, or scans without risking committin
 
 ## Help Us Test & License
 
-`squiz` is pre-1.0 (`v0.4.1`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
+`squiz` is pre-1.0 (`v0.4.2`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
 
 For security reports, see [SECURITY.md](SECURITY.md). Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
