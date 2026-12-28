@@ -1,6 +1,6 @@
 [package]
 name = "squiz"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 rust-version = "1.82"
 description = "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5 + PDFium + Office/HTML)"
@@ -37,7 +37,7 @@ pdfium-render = "0.8"
 quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "brotli", "deflate"] }
 scraper = "0.22"
-scribbly-md = { git = "https://github.com/gtfostudios/scribbly-md.git", tag = "v0.4.1" }
+scribbly-md = { git = "https://github.com/gtfostudios/scribbly-md.git", tag = "v0.5.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

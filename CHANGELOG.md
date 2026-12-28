@@ -4,6 +4,12 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-28
+
+### Changed
+- **Upgraded `scribbly-md` dependency (`v0.4.1` to `v0.5.0`):** Picks up CommonMark/GFM `<img title>` preservation, `memchr` fast paths, the tight-list event ordering fix, and removes unused app-specific parsing overhead from the Markdown normalization, TOC, plain-text, and RAG chunking pipeline.
+- **Rebuilt Linux packages (`dist/`):** Refreshed `v0.4.6` `arm64` and `amd64` `.deb` and `.rpm` packages via `nfpm` with `/etc/squiz/config.toml` at mode `0644`.
+
 ## [0.4.5] - 2026-12-28
 
 ### Added
