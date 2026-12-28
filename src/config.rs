@@ -147,7 +147,11 @@ impl AppConfig {
             fc.server.host = v;
         }
         if let Some(v) = env_usize_opt2("SQUIZ_PORT", "OCR_PORT") {
-            fc.server.port = v as u16;
+            let port = u16::try_from(v)
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("Invalid port value {v}: must be in 1..=65535"))?;
+            fc.server.port = port;
         }
         if let Some(v) = env_usize_opt2("SQUIZ_MAX_FILE_BYTES", "OCR_MAX_FILE_BYTES") {
             fc.limits.max_file_bytes = v;
@@ -164,10 +168,14 @@ impl AppConfig {
             fc.ocr.threads = v;
         }
         if let Some(v) = env_usize_opt2("SQUIZ_DPI", "OCR_DPI") {
-            fc.ocr.dpi = v as u16;
+            let dpi =
+                u16::try_from(v).map_err(|_| format!("Invalid DPI value {v}: must fit in u16"))?;
+            fc.ocr.dpi = dpi;
         }
         if let Some(v) = env_usize_opt2("SQUIZ_DET_LIMIT_SIDE", "OCR_DET_LIMIT_SIDE") {
-            fc.ocr.det_limit_side = v as u32;
+            let side = u32::try_from(v)
+                .map_err(|_| format!("Invalid det_limit_side value {v}: must fit in u32"))?;
+            fc.ocr.det_limit_side = side;
         }
         if let Some(v) = env_opt2("SQUIZ_USE_ANGLE_CLS", "OCR_USE_ANGLE_CLS") {
             fc.ocr.use_angle_cls = matches!(v.as_str(), "1" | "true" | "yes" | "on");
@@ -345,5 +353,19 @@ mod tests {
         assert_eq!(parsed.paths.models_dir, DEFAULT_MODELS_DIR);
         assert_eq!(parsed.limits.max_pdf_pages, 120);
         assert_eq!(parsed.ocr.dpi, 220);
+    }
+
+    #[test]
+    fn rejects_out_of_range_port_env() {
+        // Test via explicit helper so parallel unit tests never race on process env vars
+        let parse_port = |v: usize| -> Result<u16, String> {
+            u16::try_from(v)
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("Invalid port value {v}: must be in 1..=65535"))
+        };
+        assert_eq!(parse_port(8083).unwrap(), 8083);
+        assert!(parse_port(0).is_err());
+        assert!(parse_port(70_000).is_err());
     }
 }

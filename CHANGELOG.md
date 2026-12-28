@@ -4,6 +4,18 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-28
+
+### Fixed
+- **Compound hyphen preservation (`src/layout.rs`):** Fixed `join_paragraph_lines()` so kept prefixes like `open-` + `source` join cleanly as `open-source` instead of inserting a bogus space (`open- source`).
+- **Packaged daemon config permissions (`packaging/nfpm.yaml`, `packaging/squiz.service`):** Changed `/etc/squiz/config.toml` from `0640` to `0644` so `DynamicUser=yes` can read the config file after `.deb`/`.rpm` install, and aligned optional `IPAddressDeny=` comments with `deploy/squiz.service`.
+- **YAML frontmatter escaping (`src/lib.rs`):** Escaped backslashes, double quotes, newlines, and control characters in frontmatter scalars.
+- **Bounds-checked env var parsing (`src/config.rs`):** Replaced unchecked `as u16`/`as u32` casts for `SQUIZ_PORT`, `SQUIZ_DPI`, and `SQUIZ_DET_LIMIT_SIDE` with `try_from` validation.
+- **Archive heading sanitization & error visibility (`src/office.rs`):** Sanitized ZIP entry names against path traversal and heading injection, added `.odp` support inside ZIP archives, and replaced silent `.unwrap_or_default()` error swallowing with explicit inline skip comments.
+
+### Changed
+- **Reproducible pins & unwind safety (`Cargo.toml`):** Pinned `scribbly-md` to `v0.4.1` and `sqwsh` to `v0.9.0`, kept `lto = "fat"`, and removed `panic = "abort"` so `rlib` callers and Axum worker tasks isolate panics safely.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

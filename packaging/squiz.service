@@ -32,6 +32,9 @@ LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# Optional: restrict outbound `/convert-url` access away from private LAN CIDRs on your host
+# IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16
+# IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target

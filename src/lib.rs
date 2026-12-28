@@ -35,6 +35,22 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Escape a value for safe inclusion inside a double-quoted YAML scalar string.
+fn yaml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let normalized = s.replace("\r\n", " ");
+    for ch in normalized.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Format YAML frontmatter block prepended to Markdown when `--frontmatter` is enabled.
 pub fn format_yaml_frontmatter(
     filename: &str,
@@ -47,15 +63,15 @@ pub fn format_yaml_frontmatter(
 ) -> String {
     let mut lines = vec!["---".to_string()];
     if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-        lines.push(format!("title: \"{}\"", t.replace('"', "\\\"")));
+        lines.push(format!("title: \"{}\"", yaml_escape(t.trim())));
     }
-    lines.push(format!("filename: \"{}\"", filename.replace('"', "\\\"")));
-    lines.push(format!("format: \"{detected_ext}\""));
-    lines.push(format!("method: \"{method}\""));
+    lines.push(format!("filename: \"{}\"", yaml_escape(filename)));
+    lines.push(format!("format: \"{}\"", yaml_escape(detected_ext)));
+    lines.push(format!("method: \"{}\"", yaml_escape(method)));
     lines.push(format!("pages: {pages}"));
     lines.push(format!("words: {words}"));
     if let Some(h) = sha256 {
-        lines.push(format!("sha256: \"{h}\""));
+        lines.push(format!("sha256: \"{}\"", yaml_escape(h)));
     }
     lines.push("---".to_string());
     lines.join("\n")
@@ -208,5 +224,26 @@ pub fn build_response(
         toc,
         plain_text,
         chunks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_frontmatter_escapes_quotes_backslashes_and_newlines() {
+        let fm = format_yaml_frontmatter(
+            "report\"1.pdf",
+            ".pdf",
+            "native_pdf",
+            2,
+            150,
+            Some("Line A\r\nLine \"B\" \\ C"),
+            Some("abc123"),
+        );
+        assert!(fm.contains("title: \"Line A Line \\\"B\\\" \\\\ C\""));
+        assert!(fm.contains("filename: \"report\\\"1.pdf\""));
+        assert!(!fm.contains("Line A\nLine"));
     }
 }

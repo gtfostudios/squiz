@@ -673,6 +673,28 @@ fn parse_eml(raw: &[u8]) -> String {
     out.join("\n\n")
 }
 
+/// Sanitize an untrusted archive entry name before emitting it in Markdown headings.
+/// Strips path-traversal segments (`../`, `./`), leading slashes, control chars, and leading `#`.
+pub(crate) fn sanitize_archive_heading(name: &str) -> String {
+    let cleaned_chars: String = name
+        .replace('\\', "/")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let safe_segs: Vec<&str> = cleaned_chars
+        .split('/')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect();
+    let joined = safe_segs.join("/");
+    let trimmed = joined.trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        "entry".to_string()
+    } else {
+        trimmed.replace('#', "\\#")
+    }
+}
+
 /// Bomb-capped `.zip` archive converter: extracts supported document entries and joins as Markdown.
 fn parse_zip_archive(raw: &[u8]) -> Result<String, OcrError> {
     let mut entries = read_zip_matching_bounded(
@@ -690,6 +712,7 @@ fn parse_zip_archive(raw: &[u8]) -> Result<String, OcrError> {
                     || lower.ends_with(".json")
                     || lower.ends_with(".docx")
                     || lower.ends_with(".odt")
+                    || lower.ends_with(".odp")
                     || lower.ends_with(".pptx")
                     || lower.ends_with(".xlsx")
                     || lower.ends_with(".eml"))
@@ -701,29 +724,43 @@ fn parse_zip_archive(raw: &[u8]) -> Result<String, OcrError> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut sections = Vec::new();
     for (name, bytes) in entries.into_iter().take(64) {
+        let safe_name = sanitize_archive_heading(&name);
         let lower = name.to_ascii_lowercase();
-        let body = if lower.ends_with(".html") || lower.ends_with(".htm") {
-            convert_html_bytes(&bytes, None).0
-        } else if lower.ends_with(".docx") {
-            parse_docx(&bytes).unwrap_or_default()
-        } else if lower.ends_with(".odt") {
-            parse_odt(&bytes).unwrap_or_default()
-        } else if lower.ends_with(".pptx") {
-            parse_pptx(&bytes).unwrap_or_default()
-        } else if lower.ends_with(".xlsx") {
-            parse_spreadsheet(&bytes).unwrap_or_default()
-        } else if lower.ends_with(".csv") {
-            parse_delimited(&bytes, b',').unwrap_or_default()
-        } else if lower.ends_with(".tsv") {
-            parse_delimited(&bytes, b'\t').unwrap_or_default()
-        } else if lower.ends_with(".eml") {
-            parse_eml(&bytes)
-        } else {
-            String::from_utf8_lossy(&bytes).trim().to_string()
-        };
-        let cleaned = clean_markdown(&body);
-        if !cleaned.is_empty() {
-            sections.push(format!("## {name}\n\n{cleaned}"));
+        let parsed: Result<String, OcrError> =
+            if lower.ends_with(".html") || lower.ends_with(".htm") {
+                Ok(convert_html_bytes(&bytes, None).0)
+            } else if lower.ends_with(".docx") {
+                parse_docx(&bytes)
+            } else if lower.ends_with(".odt") {
+                parse_odt(&bytes)
+            } else if lower.ends_with(".odp") {
+                parse_odp(&bytes)
+            } else if lower.ends_with(".pptx") {
+                parse_pptx(&bytes)
+            } else if lower.ends_with(".xlsx") {
+                parse_spreadsheet(&bytes)
+            } else if lower.ends_with(".csv") {
+                parse_delimited(&bytes, b',')
+            } else if lower.ends_with(".tsv") {
+                parse_delimited(&bytes, b'\t')
+            } else if lower.ends_with(".eml") {
+                Ok(parse_eml(&bytes))
+            } else {
+                Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+            };
+        match parsed {
+            Ok(body) => {
+                let cleaned = clean_markdown(&body);
+                if !cleaned.is_empty() {
+                    sections.push(format!("## {safe_name}\n\n{cleaned}"));
+                }
+            }
+            Err(err) => {
+                let note = err.detail.replace("-->", "").replace(['\r', '\n'], " ");
+                sections.push(format!(
+                    "## {safe_name}\n\n<!-- Skipped {safe_name}: {note} -->"
+                ));
+            }
         }
     }
     Ok(sections.join("\n\n---\n\n"))
@@ -740,5 +777,14 @@ mod tests {
         assert!(md.contains("# Weekly Sync"));
         assert!(md.contains("alice@example.com"));
         assert!(md.contains("All benchmarks passed."));
+    }
+
+    #[test]
+    fn sanitizes_archive_entry_headings() {
+        assert_eq!(
+            sanitize_archive_heading("../../etc/passwd\n# injected"),
+            "etc/passwd\\# injected"
+        );
+        assert_eq!(sanitize_archive_heading("/docs/./note.md"), "docs/note.md");
     }
 }

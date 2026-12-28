@@ -22,7 +22,7 @@ contents:
     dst: "/etc/squiz/config.toml"
     type: "config|noreplace"
     file_info:
-      mode: 0640
+      mode: 0644
   - dst: "/opt/squiz"
     type: "dir"
     file_info:

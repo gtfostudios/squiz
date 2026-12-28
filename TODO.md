@@ -1,6 +1,6 @@
 # Roadmap & TODO
 
-`squiz` is pre-1.0 (`v0.3.0`). Core PDF (single/multi-column + native GFM tables), rotated-quad image OCR, Office/Email/Archive, HTML, batch CLI, loopback HTTP daemon, and stdio MCP workflows are working and tested.
+`squiz` is pre-1.0 (`v0.4.1`). Core PDF (single/multi-column + native GFM tables), rotated-quad image OCR, Office/Email/Archive, HTML, batch CLI, loopback HTTP daemon, and stdio MCP workflows are working and tested.
 
 ## Planned
 

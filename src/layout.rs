@@ -381,7 +381,7 @@ pub fn join_paragraph_lines(lines: &[String]) -> String {
             continue;
         }
 
-        let should_dehyphenate = if out.ends_with('-') && !out.ends_with("--") {
+        if out.ends_with('-') && !out.ends_with("--") {
             let before_hyphen = &out[..out.len() - 1];
             let last_word = before_hyphen
                 .rsplit(|c: char| !c.is_alphabetic())
@@ -392,17 +392,21 @@ pub fn join_paragraph_lines(lines: &[String]) -> String {
                 .next()
                 .map(|c| c.is_ascii_lowercase())
                 .unwrap_or(false);
-            last_word.len() >= 2
-                && last_word.chars().all(|c| c.is_ascii_alphabetic())
-                && next_starts_lower
-                && !KEEP_HYPHEN_PREFIXES.contains(&last_word.to_ascii_lowercase().as_str())
-        } else {
-            false
-        };
+            let is_alpha_word =
+                last_word.len() >= 2 && last_word.chars().all(|c| c.is_ascii_alphabetic());
 
-        if should_dehyphenate {
-            out.pop();
-            out.push_str(trimmed);
+            if is_alpha_word && next_starts_lower {
+                if KEEP_HYPHEN_PREFIXES.contains(&last_word.to_ascii_lowercase().as_str()) {
+                    // Keep the hyphen and join directly (`open-` + `source` -> `open-source`)
+                    out.push_str(trimmed);
+                } else {
+                    out.pop();
+                    out.push_str(trimmed);
+                }
+            } else {
+                out.push(' ');
+                out.push_str(trimmed);
+            }
         } else {
             out.push(' ');
             out.push_str(trimmed);
@@ -602,8 +606,14 @@ mod tests {
         ]);
         assert_eq!(
             joined,
-            "Deterministic documentation for open- source engines."
+            "Deterministic documentation for open-source engines."
         );
+
+        let compound = join_paragraph_lines(&["well-".to_string(), "known tool".to_string()]);
+        assert_eq!(compound, "well-known tool");
+
+        let double_dash = join_paragraph_lines(&["foo --".to_string(), "bar".to_string()]);
+        assert_eq!(double_dash, "foo -- bar");
     }
 
     #[test]
