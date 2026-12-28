@@ -1,7 +1,10 @@
-//! Single-file and directory batch conversion CLI handlers.
+//! Single-file and parallel directory batch conversion CLI handlers.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 
 use crate::config::AppConfig;
@@ -24,6 +27,8 @@ pub struct ConvertCliOpts {
     pub out_path: Option<PathBuf>,
     pub out_dir: Option<PathBuf>,
     pub incremental: bool,
+    pub jobs: Option<usize>,
+    pub strict: bool,
 }
 
 pub fn run_convert_cli(
@@ -71,35 +76,7 @@ pub fn run_convert_cli(
     .map_err(|e| e.detail)?;
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    let payload = if opts.as_json {
-        let resp = build_response(
-            None,
-            filename,
-            input_len,
-            Some(sha),
-            res,
-            latency_ms,
-            true,
-            opts.include_chunks,
-            opts.include_plain_text,
-            1200,
-        );
-        serde_json::to_string_pretty(&resp).map_err(|e| format!("JSON serialize error: {e}"))?
-    } else if opts.frontmatter {
-        let words = word_count(&res.markdown);
-        let fm = format_yaml_frontmatter(
-            &filename,
-            &res.detected_ext,
-            &res.method,
-            res.processed_pages,
-            words,
-            res.title.as_deref(),
-            Some(&sha),
-        );
-        format!("{fm}\n\n{}", res.markdown)
-    } else {
-        res.markdown
-    };
+    let payload = render_output_payload(&filename, input_len, &sha, res, latency_ms, opts)?;
 
     if let Some(dest) = opts.out_path.as_deref() {
         std::fs::write(dest, &payload)
@@ -114,6 +91,45 @@ pub fn run_convert_cli(
         println!("{payload}");
     }
     Ok(())
+}
+
+fn render_output_payload(
+    filename: &str,
+    input_len: usize,
+    sha: &str,
+    res: crate::types::ConversionResult,
+    latency_ms: u64,
+    opts: &ConvertCliOpts,
+) -> Result<String, String> {
+    if opts.as_json {
+        let resp = build_response(
+            None,
+            filename.to_string(),
+            input_len,
+            Some(sha.to_string()),
+            res,
+            latency_ms,
+            true,
+            opts.include_chunks,
+            opts.include_plain_text,
+            1200,
+        );
+        serde_json::to_string_pretty(&resp).map_err(|e| format!("JSON serialize error: {e}"))
+    } else if opts.frontmatter {
+        let words = word_count(&res.markdown);
+        let fm = format_yaml_frontmatter(
+            filename,
+            &res.detected_ext,
+            &res.method,
+            res.processed_pages,
+            words,
+            res.title.as_deref(),
+            Some(sha),
+        );
+        Ok(format!("{fm}\n\n{}", res.markdown))
+    } else {
+        Ok(res.markdown)
+    }
 }
 
 fn run_batch_convert_dir(
@@ -136,6 +152,15 @@ fn run_batch_convert_dir(
     collect_files_recursive(src_dir, out_canon.as_deref(), &mut files)?;
     files.sort();
 
+    let default_jobs = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
+    let jobs = opts
+        .jobs
+        .unwrap_or(default_jobs)
+        .max(1)
+        .min(files.len().max(1));
+
     let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
@@ -145,122 +170,133 @@ fn run_batch_convert_dir(
     ));
     let mode = ConvertMode::parse(&opts.mode_raw);
 
+    let queue = Mutex::new(VecDeque::from(files));
+    let converted = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
+    let unsupported = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+
     let batch_start = Instant::now();
-    let mut converted = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
+    // Office/HTML/EML/ZIP jobs run across `jobs` threads in parallel while OcrEngine's mutex bounds ONNX RAM.
+    thread::scope(|scope| {
+        for _ in 0..jobs {
+            let queue = &queue;
+            let converted = &converted;
+            let skipped = &skipped;
+            let unsupported = &unsupported;
+            let failed = &failed;
+            let ocr = Arc::clone(&ocr);
+            let pdf = Arc::clone(&pdf);
+            let out_dir = &out_dir;
 
-    for path in files {
-        let rel = path.strip_prefix(src_dir).unwrap_or(&path);
-        let ext_out = if opts.as_json { "json" } else { "md" };
-        let mut dest = out_dir.join(rel);
-        let stem = dest
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("output")
-            .to_string();
-        dest.set_file_name(format!("{stem}.{ext_out}"));
-
-        let raw = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("  [FAIL] {}: {e}", rel.display());
-                failed += 1;
-                continue;
-            }
-        };
-        let sha = sha256_hex(&raw);
-        let hash_path = dest.with_extension(format!("{ext_out}.sha256"));
-        if opts.incremental
-            && dest.is_file()
-            && std::fs::read_to_string(&hash_path)
-                .map(|s| s.trim() == sha)
-                .unwrap_or(false)
-        {
-            skipped += 1;
-            continue;
-        }
-
-        let filename = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("document.bin")
-            .to_string();
-        let input_len = raw.len();
-        let t0 = Instant::now();
-        match run_conversion(
-            raw,
-            &filename,
-            None,
-            mode,
-            opts.pages.clone(),
-            None,
-            cfg.max_file_bytes,
-            opts.single_column,
-            opts.include_boxes,
-            &ocr,
-            &pdf,
-        ) {
-            Ok(res) => {
-                let dt = t0.elapsed().as_millis() as u64;
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let payload = if opts.as_json {
-                    let resp = build_response(
-                        None,
-                        filename,
-                        input_len,
-                        Some(sha.clone()),
-                        res,
-                        dt,
-                        true,
-                        opts.include_chunks,
-                        opts.include_plain_text,
-                        1200,
-                    );
-                    serde_json::to_string_pretty(&resp).unwrap_or_default()
-                } else if opts.frontmatter {
-                    let words = word_count(&res.markdown);
-                    let fm = format_yaml_frontmatter(
-                        &filename,
-                        &res.detected_ext,
-                        &res.method,
-                        res.processed_pages,
-                        words,
-                        res.title.as_deref(),
-                        Some(&sha),
-                    );
-                    format!("{fm}\n\n{}", res.markdown)
-                } else {
-                    res.markdown
+            scope.spawn(move || loop {
+                let path = match queue.lock() {
+                    Ok(mut q) => q.pop_front(),
+                    Err(_) => break,
                 };
-                if let Err(e) = std::fs::write(&dest, payload) {
-                    eprintln!("  [FAIL] {}: write error: {e}", rel.display());
-                    failed += 1;
+                let Some(path) = path else { break };
+
+                let rel = path.strip_prefix(src_dir).unwrap_or(&path);
+                let ext_out = if opts.as_json { "json" } else { "md" };
+                let mut dest = out_dir.join(rel);
+                let stem = dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("output")
+                    .to_string();
+                dest.set_file_name(format!("{stem}.{ext_out}"));
+
+                let raw = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("  [FAIL] {}: {e}", rel.display());
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                let sha = sha256_hex(&raw);
+                let hash_path = dest.with_extension(format!("{ext_out}.sha256"));
+                if opts.incremental
+                    && dest.is_file()
+                    && std::fs::read_to_string(&hash_path)
+                        .map(|s| s.trim() == sha)
+                        .unwrap_or(false)
+                {
+                    skipped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                if opts.incremental {
-                    let _ = std::fs::write(&hash_path, &sha);
-                }
-                converted += 1;
-            }
-            Err(e) => {
-                eprintln!("  [FAIL] {}: {}", rel.display(), e.detail);
-                failed += 1;
-            }
-        }
-    }
 
+                let filename = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("document.bin")
+                    .to_string();
+                let input_len = raw.len();
+                let t0 = Instant::now();
+                match run_conversion(
+                    raw,
+                    &filename,
+                    None,
+                    mode,
+                    opts.pages.clone(),
+                    None,
+                    cfg.max_file_bytes,
+                    opts.single_column,
+                    opts.include_boxes,
+                    &ocr,
+                    &pdf,
+                ) {
+                    Ok(res) => {
+                        let dt = t0.elapsed().as_millis() as u64;
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let payload = match render_output_payload(
+                            &filename, input_len, &sha, res, dt, opts,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                eprintln!("  [FAIL] {}: {e}", rel.display());
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        };
+                        if let Err(e) = std::fs::write(&dest, payload) {
+                            eprintln!("  [FAIL] {}: write error: {e}", rel.display());
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if opts.incremental {
+                            let _ = std::fs::write(&hash_path, &sha);
+                        }
+                        converted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        if e.status == axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+                            && !opts.strict
+                        {
+                            unsupported.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("  [SKIP] {} ({})", rel.display(), e.detail);
+                        } else {
+                            eprintln!("  [FAIL] {}: {}", rel.display(), e.detail);
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let c = converted.load(Ordering::Relaxed);
+    let s = skipped.load(Ordering::Relaxed);
+    let u = unsupported.load(Ordering::Relaxed);
+    let f = failed.load(Ordering::Relaxed);
     eprintln!(
-        "Batch complete: {} converted, {} skipped (cached), {} failed in {} ms",
-        converted,
-        skipped,
-        failed,
+        "Batch complete ({jobs} workers): {c} converted, {s} cached, {u} unsupported skipped, {f} failed in {} ms",
         batch_start.elapsed().as_millis()
     );
-    if failed > 0 {
-        Err(format!("{failed} file(s) failed in batch conversion"))
+    if f > 0 {
+        Err(format!("{f} file(s) failed in batch conversion"))
     } else {
         Ok(())
     }

@@ -448,3 +448,122 @@ fn mcp_stdio_round_trip() {
         .unwrap()
         .contains("# MCP Works"));
 }
+
+#[test]
+fn mcp_root_confinement_and_ping() {
+    let bin = env!("CARGO_BIN_EXE_squiz");
+    let dir = std::env::temp_dir().join(format!("squiz-mcp-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok_file = dir.join("ok.txt");
+    std::fs::write(&ok_file, "inside allowed root").unwrap();
+    let escape = dir.join("../escape.txt");
+    std::fs::write(&escape, "outside root").unwrap();
+
+    let requests = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"ping","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"convert_file","arguments":{"path":ok_file.to_string_lossy()}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"convert_file","arguments":{"path":escape.to_string_lossy()}}}),
+    );
+
+    let mut child = Command::new(bin)
+        .args(["mcp", "--root", &dir.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn squiz mcp --root");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait squiz mcp --root");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&escape);
+
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
+        .collect();
+    // Notification emits no response: ids 1, 2, 3, 4
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[1]["id"], 2);
+    assert_eq!(lines[1]["result"], json!({}));
+    assert!(lines[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("inside allowed root"));
+    assert_eq!(lines[3]["result"]["isError"], true);
+    assert!(lines[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Access denied"));
+}
+
+#[test]
+fn cli_parallel_batch_incremental_and_skip_unsupported() {
+    let bin = env!("CARGO_BIN_EXE_squiz");
+    let root = std::env::temp_dir().join(format!("squiz-batch-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("src");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&src).unwrap();
+
+    std::fs::write(
+        src.join("a.html"),
+        "<html><body><h1>Alpha</h1></body></html>",
+    )
+    .unwrap();
+    std::fs::write(src.join("b.csv"), "k,v\nx,1\n").unwrap();
+    std::fs::write(src.join("ignore.xyzunknown"), "skip me").unwrap();
+
+    // First run: converts 2, skips 1 unsupported, exits 0
+    let r1 = Command::new(bin)
+        .args([
+            "convert",
+            &src.to_string_lossy(),
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "--incremental",
+            "-j",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let err1 = String::from_utf8_lossy(&r1.stderr);
+    assert!(err1.contains("2 converted"), "err1={err1}");
+    assert!(err1.contains("1 unsupported skipped"), "err1={err1}");
+    assert!(out_dir.join("a.html.md").is_file());
+    assert!(out_dir.join("b.csv.md").is_file());
+
+    // Second run: hits SHA-256 cache for both files
+    let r2 = Command::new(bin)
+        .args([
+            "convert",
+            &src.to_string_lossy(),
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "--incremental",
+            "-j",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(r2.status.success());
+    let err2 = String::from_utf8_lossy(&r2.stderr);
+    assert!(err2.contains("0 converted"), "err2={err2}");
+    assert!(err2.contains("2 cached"), "err2={err2}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

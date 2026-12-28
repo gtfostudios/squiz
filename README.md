@@ -4,7 +4,7 @@ A standalone, privacy-first Rust OCR and document-to-Markdown engine. Point `squ
 
 Named after the Australian slang *"have a squiz"* (take a close look).
 
-**Current status:** Pre-1.0 (`v0.4.3`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.4.4`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Commands & API](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -91,11 +91,11 @@ squiz convert invoice.pdf --frontmatter
 # Force OCR on a scanned PDF and emit structured JSON with RAG chunks and bounding boxes
 squiz convert scan.pdf --mode ocr --pages 1-5 --json --chunks --boxes -o scan.json
 
-# Batch-convert an entire folder with SHA-256 incremental skip caching
-squiz convert ./docs --out-dir ./markdown --frontmatter --incremental
+# Batch-convert an entire folder in parallel with SHA-256 incremental skip caching
+squiz convert ./docs --out-dir ./markdown --frontmatter --incremental -j 4
 
-# Expose squiz directly to AI agents as a lightweight stdio MCP server
-squiz mcp
+# Expose squiz directly to AI agents as a root-confined stdio MCP server
+squiz mcp --root ./docs
 ```
 
 ### 4. Run as a Loopback HTTP Daemon
@@ -133,7 +133,7 @@ See [COMMANDS.md](COMMANDS.md) for all CLI flags and HTTP endpoints, and [INSTAL
 
 | Suite | Command | Coverage |
 | :--- | :--- | :--- |
-| Rust unit & integration tests | `cargo test` | 23 tests: config, layout, hyphenation, headers/footers, geometry, warp, CTC decode, MIME sniffing, multipart EML, YAML escaping, SSRF, HTTP routes, and stdio MCP |
+| Rust unit & integration tests | `cargo test` | 26 tests: config, layout, hyphenation, headers/footers, geometry, warp, CTC decode, MIME sniffing, multipart EML, YAML escaping, setup SHA-256 pinning, SSRF, HTTP routes, parallel batch CLI, and confined stdio MCP |
 | Built-in CLI fixtures | `squiz selftest` | Deterministic HTML, CSV, and plain-text conversion (plus any private docs in gitignored `local-tests/`) |
 | Strict Clippy & format | `cargo fmt --check && cargo clippy --all-targets -- -D warnings` | Zero compiler or lint warnings |
 
@@ -143,6 +143,6 @@ To test against your own real PDFs, receipts, or scans without risking committin
 
 ## Help Us Test & License
 
-`squiz` is pre-1.0 (`v0.4.3`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
+`squiz` is pre-1.0 (`v0.4.4`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
 
 For security reports, see [SECURITY.md](SECURITY.md). Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

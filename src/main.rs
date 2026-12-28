@@ -51,6 +51,8 @@ fn main() {
             out,
             out_dir,
             incremental,
+            jobs,
+            strict,
             lib_dir,
             models_dir,
         }) => match AppConfig::load(
@@ -75,6 +77,8 @@ fn main() {
                     out_path: out,
                     out_dir,
                     incremental,
+                    jobs,
+                    strict,
                 },
             ),
             Err(e) => Err(e),
@@ -86,6 +90,7 @@ fn main() {
             skip_models,
             dry_run,
             force,
+            allow_unverified,
         }) => build_tokio_runtime().and_then(|rt| {
             rt.block_on(run_setup(
                 &dir,
@@ -94,6 +99,7 @@ fn main() {
                 skip_models,
                 dry_run,
                 force,
+                allow_unverified,
             ))
         }),
         Some(Commands::Init { output, force }) => run_init(&output, force),
@@ -115,6 +121,7 @@ fn main() {
             build_tokio_runtime().and_then(|rt| rt.block_on(run_status(&url, json)))
         }
         Some(Commands::Mcp {
+            roots,
             lib_dir,
             models_dir,
         }) => AppConfig::load(
@@ -124,7 +131,7 @@ fn main() {
             lib_dir.as_deref(),
             models_dir.as_deref(),
         )
-        .and_then(|cfg| build_tokio_runtime()?.block_on(run_mcp_stdio(cfg))),
+        .and_then(|cfg| build_tokio_runtime()?.block_on(run_mcp_stdio(cfg, roots))),
     };
 
     if let Err(err) = result {

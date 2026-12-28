@@ -1,6 +1,6 @@
 [package]
 name = "squiz"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 rust-version = "1.82"
 description = "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5 + PDFium + Office/HTML)"
@@ -43,7 +43,7 @@ serde_json = "1"
 sha2 = "0.10"
 sqwsh = { git = "https://github.com/gtfostudios/sqwsh.git", tag = "v0.9.0", default-features = false, features = ["zip-reader"] }
 tar = "0.4"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-std", "io-util"] }
 toml = "0.8"
 url = "2"
 

@@ -27,6 +27,8 @@ Convert a local PDF, image, Office document, e-book, HTML file, or plain text fi
 | `-o, --out <PATH>` | stdout | Write single-file output to a file path |
 | `--out-dir <DIR>` | none | Output directory when converting a folder in batch mode |
 | `--incremental` | `false` | Skip unchanged files in batch mode using SHA-256 sidecar hashes |
+| `-j, --jobs <N>` | `min(CPUs, 4)` | Worker thread count for batch directory conversion |
+| `--strict` | `false` | Fail batch directory conversion if any unsupported file format is encountered (otherwise skipped) |
 | `--lib-dir <DIR>` | config | Override shared library directory (`libonnxruntime.so`, `libpdfium.so`) |
 | `--models-dir <DIR>` | config | Override ONNX models directory |
 
@@ -51,7 +53,7 @@ Run the loopback HTTP API server. Invoking `squiz` with no subcommand also runs 
 
 ### `squiz setup`
 
-Download and unpack official ONNX Runtime (`libonnxruntime.so`), PDFium (`libpdfium.so`), and PP-OCRv4/v5 English models (`det.onnx`, `rec.onnx`, `dict.txt`, `cls.onnx`) for Linux `x86_64` or `aarch64`.
+Download and unpack pinned ONNX Runtime (`1.31.1`), PDFium (`chromium/8230`), and PP-OCRv4/v5 models (`det.onnx`, `rec.onnx`, `dict.txt`, `cls.onnx`) for Linux `x86_64` or `aarch64`. Pinned artifacts (`libonnxruntime.so`, `libpdfium.so`, `det.onnx`, `cls.onnx`, and English `rec.onnx` / `dict.txt`) are verified against compiled SHA-256 digests before extraction or writing to disk.
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -61,6 +63,7 @@ Download and unpack official ONNX Runtime (`libonnxruntime.so`), PDFium (`libpdf
 | `--skip-models` | `false` | Skip downloading ONNX model weights and dictionary |
 | `--dry-run` | `false` | Print planned URLs and target paths without writing files |
 | `--force` | `false` | Overwrite existing files |
+| `--allow-unverified` | `false` | Allow unpinned non-English `rec.onnx` and `dict.txt` files without a compiled SHA-256 digest |
 
 ### `squiz init`
 
@@ -92,10 +95,16 @@ Query `/health` on a running `squiz serve` daemon.
 
 ### `squiz mcp`
 
-Run a lightweight stdio JSON-RPC 2.0 MCP server exposing `convert_file`, `convert_url`, and `list_formats` to AI agents.
+Run a lightweight async stdio JSON-RPC 2.0 MCP server exposing `convert_file`, `convert_url`, and `list_formats` to AI agents (also handles `notifications/initialized` and `ping`).
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--root <DIR>` | unrestricted | Repeatable directory allowlist confining `convert_file` after canonicalization |
+| `--lib-dir <DIR>` | config | Override shared library directory |
+| `--models-dir <DIR>` | config | Override ONNX models directory |
 
 ```bash
-squiz mcp --lib-dir ~/.local/share/squiz/lib --models-dir ~/.local/share/squiz/models
+squiz mcp --root ~/docs --lib-dir ~/.local/share/squiz/lib --models-dir ~/.local/share/squiz/models
 ```
 
 ---

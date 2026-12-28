@@ -4,6 +4,14 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-28
+
+### Added
+- **Pinned runtime & model SHA-256 verification (`src/cli/setup.rs`):** Pinned `PDFIUM_VERSION` to `chromium/8230` alongside `ORT_VERSION` (`1.31.1`), added compiled SHA-256 digests for `x86_64`/`aarch64` ONNX Runtime and PDFium archives plus `det.onnx`, `cls.onnx`, and English `rec.onnx` / `dict.txt`, and refused unpinned non-English model files unless `--allow-unverified` is passed.
+- **Parallel batch conversion & unsupported-file skipping (`src/cli/convert.rs`):** Added a `std::thread::scope` worker pool (`-j/--jobs`, default `min(CPUs, 4)`) so Office/HTML/EML/ZIP conversions run concurrently while `OcrEngine`'s mutex bounds ONNX RAM. Unsupported extensions are skipped with a warning by default unless `--strict` is set.
+- **MCP root confinement & protocol completeness (`src/mcp.rs`):** Added repeatable `--root <DIR>` canonicalized path confinement on `convert_file`, switched stdio handling to async Tokio `stdin`/`stdout`, initialized the SSRF-safe HTTP client lazily on first `convert_url`, and handled `notifications/initialized` and `ping`.
+- **Integration & unit tests (`tests/integration.rs`, `src/cli/setup.rs`):** Added tests for SHA-256 mismatch and unpinned rejection, MCP `--root` confinement plus `ping`, and parallel batch `--incremental` conversion with unsupported-file skipping.
+
 ## [0.4.3] - 2026-12-28
 
 ### Added

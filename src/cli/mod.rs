@@ -6,7 +6,9 @@ mod setup;
 
 pub use convert::{run_convert_cli, ConvertCliOpts};
 pub use selftest::run_selftest;
-pub use setup::{build_setup_plan, run_setup, SetupPlan, ORT_VERSION};
+pub use setup::{
+    build_setup_plan, run_setup, verify_sha256, SetupPlan, ORT_VERSION, PDFIUM_VERSION,
+};
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -84,6 +86,12 @@ pub enum Commands {
         /// Skip unchanged files in batch mode using SHA-256 sidecar hashes
         #[arg(long)]
         incremental: bool,
+        /// Worker thread count for batch directory conversion (default: min(CPUs, 4))
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+        /// Fail batch directory conversion if any unsupported file format is encountered
+        #[arg(long)]
+        strict: bool,
         /// Override shared library directory
         #[arg(long)]
         lib_dir: Option<PathBuf>,
@@ -112,6 +120,9 @@ pub enum Commands {
         /// Overwrite existing files even if already present
         #[arg(long)]
         force: bool,
+        /// Allow unpinned non-English model files without a compiled SHA-256 digest
+        #[arg(long)]
+        allow_unverified: bool,
     },
 
     /// Generate a thoroughly commented `squiz.toml` configuration file
@@ -149,6 +160,9 @@ pub enum Commands {
 
     /// Run a lightweight stdio JSON-RPC 2.0 MCP server (`convert_file`, `convert_url`, `list_formats`)
     Mcp {
+        /// Restrict `convert_file` to paths inside these root directories (repeatable)
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
         /// Override shared library directory
         #[arg(long)]
         lib_dir: Option<PathBuf>,
