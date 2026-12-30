@@ -3,7 +3,7 @@
 use fast_image_resize as fr;
 use image::RgbImage;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 
 use super::geometry::{dist, min_area_rect, order_quad_points, unclip_oriented_rect, OrientedQuad};
 use super::warp::resize_rgb_into;
@@ -37,23 +37,29 @@ pub(crate) fn run_detection(
         fr::FilterType::Bilinear,
     )?;
 
-    // 2. Pack NCHW f32 tensor (ImageNet mean/std in BGR order) using autovectorizable chunks_exact(3)
+    // 2. Pack NCHW f32 tensor (ImageNet mean/std in BGR order) via runtime-dispatched SIMD (`squiz-hw`)
     let hw = (det_w as usize) * (det_h as usize);
-    let mut tensor_data = vec![0.0f32; 3 * hw];
-    let (ch_b, rest) = tensor_data.split_at_mut(hw);
-    let (ch_g, ch_r) = rest.split_at_mut(hw);
-    const INV255: f32 = 1.0 / 255.0;
-    const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-    const INV_STD: [f32; 3] = [1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225];
-    for (i, px) in resized_raw.chunks_exact(3).enumerate() {
-        ch_b[i] = (px[2] as f32 * INV255 - MEAN[0]) * INV_STD[0];
-        ch_g[i] = (px[1] as f32 * INV255 - MEAN[1]) * INV_STD[1];
-        ch_r[i] = (px[0] as f32 * INV255 - MEAN[2]) * INV_STD[2];
+    let tensor_len = 3 * hw;
+    if scratch.tensor_buf.len() < tensor_len {
+        scratch.tensor_buf.resize(tensor_len, 0.0);
     }
+    let tensor_slice = &mut scratch.tensor_buf[..tensor_len];
+    let (ch_b, rest) = tensor_slice.split_at_mut(hw);
+    let (ch_g, ch_r) = rest.split_at_mut(hw);
+    // Pre-folded affine constants: (px / 255.0 - mean) / std == px * scale + bias
+    const SCALE_BGR: [f32; 3] = [
+        1.0 / (255.0 * 0.229),
+        1.0 / (255.0 * 0.224),
+        1.0 / (255.0 * 0.225),
+    ];
+    const BIAS_BGR: [f32; 3] = [-0.485 / 0.229, -0.456 / 0.224, -0.406 / 0.225];
+    squiz_hw::rgb_u8_to_bgr_nchw_f32(resized_raw, ch_b, ch_g, ch_r, SCALE_BGR, BIAS_BGR);
 
-    let input_tensor =
-        Tensor::from_array(([1usize, 3, det_h as usize, det_w as usize], tensor_data))
-            .map_err(|e| OcrError::internal(format!("Det tensor error: {e}")))?;
+    let input_tensor = TensorRef::from_array_view((
+        [1usize, 3, det_h as usize, det_w as usize],
+        &*tensor_slice,
+    ))
+    .map_err(|e| OcrError::internal(format!("Det tensor error: {e}")))?;
     let outputs = det
         .run(ort::inputs!["x" => input_tensor])
         .map_err(|e| OcrError::internal(format!("Det inference error: {e}")))?;
@@ -85,14 +91,18 @@ fn extract_dbnet_quads(
     scratch: &mut ScratchBuffers,
 ) -> Vec<OrientedQuad> {
     let n = w * h;
-    if prob.len() < n || w == 0 || h == 0 {
+    if prob.len() < n || w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
         return Vec::new();
     }
 
-    // Reuse a single visited bitmap (zero separate mask allocation)
-    scratch.visited.clear();
-    scratch.visited.resize(n, 0);
-    let visited = &mut scratch.visited;
+    // 1. SIMD-threshold `prob > DET_THRESH` into a packed u64 bitmask (8x smaller than Vec<u8>)
+    let word_count = n.div_ceil(64);
+    if scratch.mask_words.len() < word_count {
+        scratch.mask_words.resize(word_count, 0);
+    }
+    let mask_words = &mut scratch.mask_words[..word_count];
+    squiz_hw::threshold_f32_gt_bitmask(&prob[..n], DET_THRESH, mask_words);
+
     let queue = &mut scratch.queue;
     let boundary = &mut scratch.boundary;
     let mut quads: Vec<OrientedQuad> = Vec::new();
@@ -100,128 +110,141 @@ fn extract_dbnet_quads(
     let scale_x = orig_w / w as f32;
     let scale_y = orig_h / h as f32;
 
-    for start in 0..n {
-        if prob[start] <= DET_THRESH || visited[start] != 0 {
-            continue;
-        }
-        visited[start] = 1;
-        queue.clear();
-        boundary.clear();
-        queue.push(start);
-
-        let mut min_x = w;
-        let mut max_x = 0usize;
-        let mut min_y = h;
-        let mut max_y = 0usize;
-        let mut score_sum = 0.0f32;
-        let mut head = 0usize;
-
-        while head < queue.len() {
-            let idx = queue[head];
-            head += 1;
-            let y = idx / w;
-            let x = idx % w;
-            score_sum += prob[idx];
-
-            if x < min_x {
-                min_x = x;
-            }
-            if x > max_x {
-                max_x = x;
-            }
-            if y < min_y {
-                min_y = y;
-            }
-            if y > max_y {
-                max_y = y;
-            }
-
-            let mut is_border = x == 0 || x + 1 == w || y == 0 || y + 1 == h;
-            if x > 0 {
-                let nb = idx - 1;
-                if prob[nb] <= DET_THRESH {
-                    is_border = true;
-                } else if visited[nb] == 0 {
-                    visited[nb] = 1;
-                    queue.push(nb);
-                }
-            }
-            if x + 1 < w {
-                let nb = idx + 1;
-                if prob[nb] <= DET_THRESH {
-                    is_border = true;
-                } else if visited[nb] == 0 {
-                    visited[nb] = 1;
-                    queue.push(nb);
-                }
-            }
-            if y > 0 {
-                let nb = idx - w;
-                if prob[nb] <= DET_THRESH {
-                    is_border = true;
-                } else if visited[nb] == 0 {
-                    visited[nb] = 1;
-                    queue.push(nb);
-                }
-            }
-            if y + 1 < h {
-                let nb = idx + w;
-                if prob[nb] <= DET_THRESH {
-                    is_border = true;
-                } else if visited[nb] == 0 {
-                    visited[nb] = 1;
-                    queue.push(nb);
-                }
-            }
-
-            if is_border {
-                boundary.push((x as f32 + 0.5, y as f32 + 0.5));
-            }
-        }
-
-        let bw = (max_x - min_x + 1) as f32;
-        let bh = (max_y - min_y + 1) as f32;
-        if bw < 3.0 || bh < 3.0 || queue.len() < 9 {
-            continue;
-        }
-
-        // Component mean probability score (tighter than full AABB mean for tilted lines)
-        let box_score = score_sum / queue.len() as f32;
-        if box_score < DET_BOX_THRESH {
-            continue;
-        }
-
-        let rect = min_area_rect(boundary);
-        let unclipped = unclip_oriented_rect(rect, DET_UNCLIP_RATIO);
-        let ordered = order_quad_points(unclipped);
-
-        let mut pts = [(0.0f32, 0.0f32); 4];
-        let mut qx1 = f32::INFINITY;
-        let mut qy1 = f32::INFINITY;
-        let mut qx2 = f32::NEG_INFINITY;
-        let mut qy2 = f32::NEG_INFINITY;
-        for (i, (px, py)) in ordered.into_iter().enumerate() {
-            let sx = (px * scale_x).clamp(0.0, orig_w - 1.0);
-            let sy = (py * scale_y).clamp(0.0, orig_h - 1.0);
-            pts[i] = (sx, sy);
-            qx1 = qx1.min(sx);
-            qy1 = qy1.min(sy);
-            qx2 = qx2.max(sx);
-            qy2 = qy2.max(sy);
-        }
-
-        let edge_w = dist(pts[0], pts[1]).max(dist(pts[2], pts[3]));
-        let edge_h = dist(pts[0], pts[3]).max(dist(pts[1], pts[2]));
-        if edge_w >= 4.0 && edge_h >= 4.0 {
-            quads.push(OrientedQuad {
-                pts,
-                x1: qx1,
-                y1: qy1,
-                x2: qx2,
-                y2: qy2,
-            });
-            if quads.len() >= DET_MAX_CANDIDATES {
+    // 2. Scan 64 pixels per cycle via `trailing_zeros()`, clearing visited bits directly in `mask_words`
+    for word_idx in 0..word_count {
+        while mask_words[word_idx] != 0 {
+            let bit = mask_words[word_idx].trailing_zeros() as usize;
+            mask_words[word_idx] &= !(1u64 << bit);
+            let start = (word_idx << 6) | bit;
+            if start >= n {
                 break;
+            }
+            let sy = (start / w) as u16;
+            let sx = (start % w) as u16;
+
+            queue.clear();
+            boundary.clear();
+            queue.push((sx, sy));
+
+            let mut min_x = sx as usize;
+            let mut max_x = sx as usize;
+            let mut min_y = sy as usize;
+            let mut max_y = sy as usize;
+            let mut score_sum = 0.0f32;
+            let mut head = 0usize;
+
+            while head < queue.len() {
+                let (xu, yu) = queue[head];
+                head += 1;
+                let x = xu as usize;
+                let y = yu as usize;
+                let idx = y * w + x;
+                score_sum += prob[idx];
+
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+
+                let mut is_border = x == 0 || x + 1 == w || y == 0 || y + 1 == h;
+                if x > 0 {
+                    let nb = idx - 1;
+                    let bit_m = 1u64 << (nb & 63);
+                    if (mask_words[nb >> 6] & bit_m) != 0 {
+                        mask_words[nb >> 6] &= !bit_m;
+                        queue.push((xu - 1, yu));
+                    } else if prob[nb] <= DET_THRESH {
+                        is_border = true;
+                    }
+                }
+                if x + 1 < w {
+                    let nb = idx + 1;
+                    let bit_m = 1u64 << (nb & 63);
+                    if (mask_words[nb >> 6] & bit_m) != 0 {
+                        mask_words[nb >> 6] &= !bit_m;
+                        queue.push((xu + 1, yu));
+                    } else if prob[nb] <= DET_THRESH {
+                        is_border = true;
+                    }
+                }
+                if y > 0 {
+                    let nb = idx - w;
+                    let bit_m = 1u64 << (nb & 63);
+                    if (mask_words[nb >> 6] & bit_m) != 0 {
+                        mask_words[nb >> 6] &= !bit_m;
+                        queue.push((xu, yu - 1));
+                    } else if prob[nb] <= DET_THRESH {
+                        is_border = true;
+                    }
+                }
+                if y + 1 < h {
+                    let nb = idx + w;
+                    let bit_m = 1u64 << (nb & 63);
+                    if (mask_words[nb >> 6] & bit_m) != 0 {
+                        mask_words[nb >> 6] &= !bit_m;
+                        queue.push((xu, yu + 1));
+                    } else if prob[nb] <= DET_THRESH {
+                        is_border = true;
+                    }
+                }
+
+                if is_border {
+                    boundary.push((x as f32 + 0.5, y as f32 + 0.5));
+                }
+            }
+
+            let bw = (max_x - min_x + 1) as f32;
+            let bh = (max_y - min_y + 1) as f32;
+            if bw < 3.0 || bh < 3.0 || queue.len() < 9 {
+                continue;
+            }
+
+            // Component mean probability score (tighter than full AABB mean for tilted lines)
+            let box_score = score_sum / queue.len() as f32;
+            if box_score < DET_BOX_THRESH {
+                continue;
+            }
+
+            let rect = min_area_rect(boundary);
+            let unclipped = unclip_oriented_rect(rect, DET_UNCLIP_RATIO);
+            let ordered = order_quad_points(unclipped);
+
+            let mut pts = [(0.0f32, 0.0f32); 4];
+            let mut qx1 = f32::INFINITY;
+            let mut qy1 = f32::INFINITY;
+            let mut qx2 = f32::NEG_INFINITY;
+            let mut qy2 = f32::NEG_INFINITY;
+            for (i, (px, py)) in ordered.into_iter().enumerate() {
+                let sx = (px * scale_x).clamp(0.0, orig_w - 1.0);
+                let sy = (py * scale_y).clamp(0.0, orig_h - 1.0);
+                pts[i] = (sx, sy);
+                qx1 = qx1.min(sx);
+                qy1 = qy1.min(sy);
+                qx2 = qx2.max(sx);
+                qy2 = qy2.max(sy);
+            }
+
+            let edge_w = dist(pts[0], pts[1]).max(dist(pts[2], pts[3]));
+            let edge_h = dist(pts[0], pts[3]).max(dist(pts[1], pts[2]));
+            if edge_w >= 4.0 && edge_h >= 4.0 {
+                quads.push(OrientedQuad {
+                    pts,
+                    x1: qx1,
+                    y1: qy1,
+                    x2: qx2,
+                    y2: qy2,
+                });
+                if quads.len() >= DET_MAX_CANDIDATES {
+                    return quads;
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
 //! `squiz` binary entrypoint — CLI, loopback HTTP API daemon, and stdio MCP server.
 
+#![forbid(unsafe_code)]
+
 use clap::Parser;
 
 use squiz::cli::{

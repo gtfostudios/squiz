@@ -10,6 +10,8 @@ mod geometry;
 mod recognize;
 mod warp;
 
+#[cfg(feature = "xnnpack")]
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -18,9 +20,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fast_image_resize as fr;
 use image::RgbImage;
 use ort::environment::{Environment, GlobalThreadPoolOptions};
+#[cfg(feature = "cuda")]
+use ort::ep::ArenaExtendStrategy;
+#[cfg(any(feature = "cuda", feature = "openvino", feature = "xnnpack"))]
+use ort::ep::ExecutionProvider;
 use ort::ep;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
+use squiz_hw::{
+    cpu_caps, probe_gpu_availability, ExecutionBackend, LifecycleMode, WorkloadProfile,
+    WorkloadRouter,
+};
 
 use crate::layout::{join_paragraph_lines, segment_reading_order, LayoutBox};
 use crate::pages::{clean_markdown, round2, word_count};
@@ -28,7 +38,7 @@ use crate::types::{ConversionResult, OcrBoxOut, OcrError, PageResult};
 
 use self::detect::run_detection;
 use self::recognize::{run_angle_cls, run_recognition};
-use self::warp::{decode_image_frames, extract_quad_crop, resize_rgb};
+use self::warp::{decode_image_frames, extract_quad_crop_for_rec, resize_rgb};
 
 pub(crate) const MAX_IMAGE_SIDE: u32 = 3200;
 pub(crate) const DET_THRESH: f32 = 0.3;
@@ -42,6 +52,82 @@ pub(crate) const CLS_IMG_H: u32 = 48;
 pub(crate) const CLS_IMG_W: u32 = 192;
 pub(crate) const CLS_THRESH: f32 = 0.9;
 
+/// Preferred ONNX Runtime execution provider policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionProviderChoice {
+    /// Enforce the Headless GPU Cold-Start Crossover Law via `squiz_hw::WorkloadRouter`:
+    /// stay on CPU SIMD for one-shot CLI turns; escalate to CUDA/OpenVINO/XNNPACK in
+    /// persistent daemons or large multi-page batches when available, with silent CPU fallback.
+    #[default]
+    Auto,
+    /// Force ONNX Runtime CPU execution provider.
+    Cpu,
+    /// Prefer NVIDIA CUDA execution provider (falls back to CPU if unavailable).
+    Cuda,
+    /// Prefer XNNPACK execution provider (falls back to CPU if unavailable).
+    Xnnpack,
+    /// Prefer Intel OpenVINO execution provider (falls back to CPU if unavailable).
+    OpenVino,
+}
+
+impl ExecutionProviderChoice {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "cpu" => Ok(Self::Cpu),
+            "cuda" | "gpu" => Ok(Self::Cuda),
+            "xnnpack" => Ok(Self::Xnnpack),
+            "openvino" | "ov" => Ok(Self::OpenVino),
+            other => Err(format!(
+                "Invalid execution_provider '{other}': expected one of auto, cpu, cuda, xnnpack, openvino"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::Xnnpack => "xnnpack",
+            Self::OpenVino => "openvino",
+        }
+    }
+}
+
+/// INT8 model selection policy (`det_int8.onnx` / `rec_int8.onnx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuantizedPolicy {
+    /// Always prefer FP32 (fastest & highest accuracy on stock ARM64 and non-VNNI CPUs).
+    #[default]
+    Off,
+    /// Always prefer INT8 quantized models when present.
+    On,
+    /// Automatically prefer INT8 only on CPUs with hardware VNNI (`AVX-VNNI` / `AVX-512`).
+    Auto,
+}
+
+impl QuantizedPolicy {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "1" | "true" | "yes" | "on" => Self::On,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn should_use_int8(self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On => true,
+            Self::Auto => {
+                let caps = cpu_caps();
+                caps.avx_vnni || caps.avx512f
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OcrEngineConfig {
     pub lib_dir: PathBuf,
@@ -51,24 +137,30 @@ pub struct OcrEngineConfig {
     pub use_angle_cls: bool,
     pub idle_unload_secs: u64,
     pub prefer_quantized: bool,
+    pub quantized_policy: QuantizedPolicy,
+    pub execution_provider: ExecutionProviderChoice,
+    pub lifecycle: LifecycleMode,
+    pub expected_frames: u32,
 }
 
 pub(crate) struct ScratchBuffers {
-    pub visited: Vec<u8>,
-    pub queue: Vec<usize>,
+    pub mask_words: Vec<u64>,
+    pub queue: Vec<(u16, u16)>,
     pub boundary: Vec<(f32, f32)>,
     pub resizer: fr::Resizer,
     pub resize_buf: Vec<u8>,
+    pub tensor_buf: Vec<f32>,
 }
 
 impl ScratchBuffers {
     fn new() -> Self {
         Self {
-            visited: Vec::new(),
+            mask_words: Vec::new(),
             queue: Vec::with_capacity(512),
             boundary: Vec::with_capacity(256),
             resizer: fr::Resizer::new(),
             resize_buf: Vec::new(),
+            tensor_buf: Vec::new(),
         }
     }
 }
@@ -86,6 +178,7 @@ pub struct OcrEngine {
     models: Mutex<Option<LoadedModels>>,
     loaded_flag: AtomicBool,
     last_used_epoch: AtomicU64,
+    active_ep_label: Mutex<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,16 +197,28 @@ static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
 impl OcrEngine {
     pub fn new(cfg: OcrEngineConfig) -> Self {
+        let initial_ep = preview_ep_label(&cfg);
         Self {
             cfg,
             models: Mutex::new(None),
             loaded_flag: AtomicBool::new(false),
             last_used_epoch: AtomicU64::new(0),
+            active_ep_label: Mutex::new(initial_ep),
         }
     }
 
     pub fn is_loaded(&self) -> bool {
         self.loaded_flag.load(Ordering::Relaxed)
+    }
+
+    /// Human-readable hardware & execution provider summary for `/health` and diagnostics.
+    pub fn compute_label(&self) -> String {
+        let ep = self
+            .active_ep_label
+            .lock()
+            .map(|g| *g)
+            .unwrap_or("CPU");
+        format!("{} | EP: {ep}", cpu_caps())
     }
 
     /// Unload ONNX sessions if idle past `idle_unload_secs`, freeing model and arena RAM.
@@ -244,14 +349,10 @@ impl OcrEngine {
             return Ok((String::new(), None, Vec::new()));
         }
 
-        // 4. Rectify each tilted quad via pure-Rust 4-point perspective warp (or fast axis-aligned crop)
+        // 4. Rectify each tilted quad via fused perspective warp -> REC_IMG_H (or fast axis-aligned crop)
         let mut crops: Vec<(usize, RgbImage)> = Vec::with_capacity(quads.len());
         for (idx, q) in quads.iter().enumerate() {
-            if let Some(mut crop) = extract_quad_crop(img, q) {
-                // Rotate tall vertical text strips 90 deg CCW for horizontal recognition
-                if crop.height() as f32 >= crop.width() as f32 * 1.5 {
-                    crop = image::imageops::rotate270(&crop);
-                }
+            if let Some(crop) = extract_quad_crop_for_rec(img, q, REC_IMG_H, REC_MAX_W) {
                 crops.push((idx, crop));
             }
         }
@@ -265,6 +366,8 @@ impl OcrEngine {
         let rec_results =
             run_recognition(&mut models.rec, &models.vocab, &mut models.scratch, &crops)?;
         self.last_used_epoch.store(unix_now(), Ordering::Relaxed);
+        // Release ONNX mutex before layout reconstruction so concurrent requests aren't blocked on CPU layout work
+        drop(guard);
 
         let mut recognized = Vec::with_capacity(rec_results.len());
         let mut out_boxes = Vec::with_capacity(rec_results.len());
@@ -330,28 +433,22 @@ impl OcrEngine {
             Err(msg) => return Err(OcrError::internal(msg.clone())),
         };
 
-        let det_path = resolve_model_file(
-            &self.cfg.models_dir,
-            "det_int8.onnx",
-            "det.onnx",
-            self.cfg.prefer_quantized,
-        );
-        let rec_path = resolve_model_file(
-            &self.cfg.models_dir,
-            "rec_int8.onnx",
-            "rec.onnx",
-            self.cfg.prefer_quantized,
-        );
+        let use_int8 = self.cfg.prefer_quantized || self.cfg.quantized_policy.should_use_int8();
+        let det_path = resolve_model_file(&self.cfg.models_dir, "det_int8.onnx", "det.onnx", use_int8);
+        let rec_path = resolve_model_file(&self.cfg.models_dir, "rec_int8.onnx", "rec.onnx", use_int8);
         let cls_path = self.cfg.models_dir.join("cls.onnx");
         let dict_path = self.cfg.models_dir.join("dict.txt");
 
-        let det = build_session(env, &det_path)?;
-        let rec = build_session(env, &rec_path)?;
+        let (det, active_ep) = build_session(env, &det_path, &self.cfg)?;
+        let (rec, _) = build_session(env, &rec_path, &self.cfg)?;
         let cls = if self.cfg.use_angle_cls && cls_path.exists() {
-            Some(build_session(env, &cls_path)?)
+            Some(build_session(env, &cls_path, &self.cfg)?.0)
         } else {
             None
         };
+        if let Ok(mut ep_guard) = self.active_ep_label.lock() {
+            *ep_guard = active_ep;
+        }
 
         // Load dictionary from dict.txt, or fall back to ONNX embedded `character` metadata (PP-OCRv5/v6)
         let dict_raw = if dict_path.exists() {
@@ -390,21 +487,194 @@ impl OcrEngine {
     }
 }
 
-fn build_session(env: &Environment, path: &Path) -> Result<Session, OcrError> {
+/// Estimate the initial EP label before `libonnxruntime.so` is lazily loaded.
+fn preview_ep_label(cfg: &OcrEngineConfig) -> &'static str {
+    let gpu = probe_gpu_availability();
+    match cfg.execution_provider {
+        ExecutionProviderChoice::Cpu => "CPU",
+        ExecutionProviderChoice::Cuda => {
+            if gpu.nvidia_or_dxg {
+                "CUDA (lazy)"
+            } else {
+                "CPU (CUDA requested, no GPU node)"
+            }
+        }
+        ExecutionProviderChoice::Xnnpack => "XNNPACK (lazy)",
+        ExecutionProviderChoice::OpenVino => "OpenVINO (lazy)",
+        ExecutionProviderChoice::Auto => {
+            let decision = route_ocr_workload(cfg);
+            match decision.backend {
+                ExecutionBackend::GpuCompute if gpu.nvidia_or_dxg => "CUDA (auto, lazy)",
+                ExecutionBackend::GpuCompute if gpu.drm_render_node => "OpenVINO (auto, lazy)",
+                _ => "CPU SIMD (auto)",
+            }
+        }
+    }
+}
+
+/// Evaluate the Headless GPU Cold-Start Crossover Law via `squiz_hw::WorkloadRouter`.
+fn route_ocr_workload(cfg: &OcrEngineConfig) -> squiz_hw::RouteDecision {
+    let router = WorkloadRouter::host();
+    let frames = cfg.expected_frames.max(1);
+    let side = u64::from(cfg.det_limit_side.max(640));
+    let pixels_per_frame = side.saturating_mul(side);
+    // PP-OCRv4 DBNet + PP-OCRv5 Rec executes ~2.5-6 GFLOPs per page; persistent daemons
+    // amortize driver init across requests so we give them high op count when GPU is present.
+    let estimated_ops = match cfg.lifecycle {
+        LifecycleMode::PersistentDaemon => 2_500_000_000u64,
+        LifecycleMode::OneShotCli => u64::from(frames).saturating_mul(2_500_000_000u64),
+    };
+    let total_pixels = match cfg.lifecycle {
+        LifecycleMode::PersistentDaemon => pixels_per_frame.saturating_mul(24),
+        LifecycleMode::OneShotCli => pixels_per_frame.saturating_mul(u64::from(frames)),
+    };
+    router.select(WorkloadProfile {
+        total_pixels,
+        frame_count: frames,
+        estimated_ops,
+        transfer_bytes: pixels_per_frame.saturating_mul(3),
+        lifecycle: cfg.lifecycle,
+        gpu_backend_compiled: cfg!(any(feature = "cuda", feature = "openvino")),
+    })
+}
+
+fn try_build_cuda_ep(gpu_available: bool) -> Option<ep::ExecutionProviderDispatch> {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_available && ep::CUDA::is_available().unwrap_or(false) {
+            return Some(
+                ep::CUDA::default()
+                    .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
+                    .with_tf32(true)
+                    .build(),
+            );
+        }
+    }
+    let _ = gpu_available;
+    None
+}
+
+fn try_build_openvino_ep(threads: usize) -> Option<ep::ExecutionProviderDispatch> {
+    #[cfg(feature = "openvino")]
+    {
+        if ep::OpenVINO::is_available().unwrap_or(false) {
+            return Some(
+                ep::OpenVINO::default()
+                    .with_num_threads(threads.max(1))
+                    .build(),
+            );
+        }
+    }
+    let _ = threads;
+    None
+}
+
+fn try_build_xnnpack_ep(threads: usize) -> Option<ep::ExecutionProviderDispatch> {
+    #[cfg(feature = "xnnpack")]
+    {
+        if ep::XNNPACK::is_available().unwrap_or(false) {
+            let t = NonZeroUsize::new(threads.max(1)).unwrap_or(NonZeroUsize::MIN);
+            return Some(ep::XNNPACK::default().with_intra_op_num_threads(t).build());
+        }
+    }
+    let _ = threads;
+    None
+}
+
+fn build_session(
+    env: &Environment,
+    path: &Path,
+    cfg: &OcrEngineConfig,
+) -> Result<(Session, &'static str), OcrError> {
+    let cpu_ep = ep::CPU::default().with_arena_allocator(false).build();
+    let gpu = probe_gpu_availability();
+
+    // Decide execution provider list obeying the Headless GPU Cold-Start Crossover Law
+    let (providers, ep_label, use_xnnpack_threads) = match cfg.execution_provider {
+        ExecutionProviderChoice::Cpu => (vec![cpu_ep], "CPU", false),
+        ExecutionProviderChoice::Cuda => {
+            if let Some(cuda_ep) = try_build_cuda_ep(gpu.nvidia_or_dxg) {
+                (vec![cuda_ep, cpu_ep], "CUDA", false)
+            } else {
+                eprintln!(
+                    "[squiz] CUDA EP unavailable (build with `--features gpu` and GPU libonnxruntime.so); falling back to CPU"
+                );
+                (vec![cpu_ep], "CPU (CUDA fallback)", false)
+            }
+        }
+        ExecutionProviderChoice::Xnnpack => {
+            if let Some(xnn) = try_build_xnnpack_ep(cfg.threads) {
+                (vec![xnn, cpu_ep], "XNNPACK", true)
+            } else {
+                (vec![cpu_ep], "CPU (XNNPACK fallback)", false)
+            }
+        }
+        ExecutionProviderChoice::OpenVino => {
+            if let Some(ov) = try_build_openvino_ep(cfg.threads) {
+                (vec![ov, cpu_ep], "OpenVINO", false)
+            } else {
+                (vec![cpu_ep], "CPU (OpenVINO fallback)", false)
+            }
+        }
+        ExecutionProviderChoice::Auto => {
+            let decision = route_ocr_workload(cfg);
+            match decision.backend {
+                ExecutionBackend::GpuCompute if gpu.nvidia_or_dxg => {
+                    if let Some(cuda_ep) = try_build_cuda_ep(true) {
+                        (vec![cuda_ep, cpu_ep], "CUDA", false)
+                    } else {
+                        (vec![cpu_ep], "CPU", false)
+                    }
+                }
+                ExecutionBackend::GpuCompute if gpu.drm_render_node => {
+                    if let Some(ov) = try_build_openvino_ep(cfg.threads) {
+                        (vec![ov, cpu_ep], "OpenVINO", false)
+                    } else {
+                        (vec![cpu_ep], "CPU", false)
+                    }
+                }
+                _ => {
+                    // On ARMv8.2 DotProd (e.g. Cortex-A76), opt into XNNPACK when compiled into libonnxruntime.so
+                    if cpu_caps().neon_dotprod {
+                        if let Some(xnn) = try_build_xnnpack_ep(cfg.threads) {
+                            (vec![xnn, cpu_ep], "XNNPACK", true)
+                        } else {
+                            (vec![cpu_ep], "CPU", false)
+                        }
+                    } else {
+                        (vec![cpu_ep], "CPU", false)
+                    }
+                }
+            }
+        }
+    };
+
     // Share the single ONNX global thread pool across det/rec/cls (halves thread count & glibc arenas)
     // and disable CPU memory arena hoarding so variable-shape OCR tensors return to the OS.
-    Session::builder(env)
+    let mut builder = Session::builder(env)
         .map_err(|e| OcrError::internal(format!("ORT session builder error: {e}")))?
-        .with_execution_providers([ep::CPU::default().with_arena_allocator(false).build()])
-        .map_err(|e| OcrError::internal(format!("ORT CPU EP error: {e}")))?
+        .with_execution_providers(providers)
+        .map_err(|e| OcrError::internal(format!("ORT EP error: {e}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| OcrError::internal(format!("ORT opt level error: {e}")))?
         .with_memory_pattern(false)
         .map_err(|e| OcrError::internal(format!("ORT memory_pattern error: {e}")))?
         .with_config_entry("session.set_denormal_as_zero", "1")
-        .map_err(|e| OcrError::internal(format!("ORT denormal config error: {e}")))?
+        .map_err(|e| OcrError::internal(format!("ORT denormal config error: {e}")))?;
+
+    if use_xnnpack_threads {
+        // Avoid threadpool contention when XNNPACK owns its own intra-op threadpool
+        builder = builder
+            .with_intra_op_spinning(false)
+            .map_err(|e| OcrError::internal(format!("ORT intra_op_spinning error: {e}")))?
+            .with_intra_threads(1)
+            .map_err(|e| OcrError::internal(format!("ORT intra_threads error: {e}")))?;
+    }
+
+    let session = builder
         .commit_from_file(path)
-        .map_err(|e| OcrError::internal(format!("Failed loading ONNX {}: {e}", path.display())))
+        .map_err(|e| OcrError::internal(format!("Failed loading ONNX {}: {e}", path.display())))?;
+    Ok((session, ep_label))
 }
 
 fn resolve_model_file(dir: &Path, int8_name: &str, fp32_name: &str, prefer_int8: bool) -> PathBuf {

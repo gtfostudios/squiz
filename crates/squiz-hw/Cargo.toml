@@ -1,0 +1,13 @@
+[package]
+name = "squiz-hw"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+description = "Zero-dependency quarantined CPU SIMD leaf kernels and GPU crossover router for squiz (AVX2/FMA/SSSE3/SSE2, ARMv8 NEON+DotProd, SWAR)"
+repository = "https://github.com/gtfostudios/squiz"
+
+[dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

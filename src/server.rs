@@ -26,7 +26,6 @@ struct AppState {
     started_at: Instant,
     max_file_bytes: usize,
     max_pdf_pages: usize,
-    compute_label: String,
     active_jobs: AtomicUsize,
     job_semaphore: Semaphore,
     ocr: Arc<OcrEngine>,
@@ -89,11 +88,9 @@ struct UrlConvertPayload {
 
 /// Build the configured Axum `Router` (reusable in integration tests without spawning a socket).
 pub fn build_router(cfg: &AppConfig) -> (Router, Arc<OcrEngine>) {
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-
-    let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
+    let mut ocr_cfg = cfg.ocr_cfg.clone();
+    ocr_cfg.lifecycle = squiz_hw::LifecycleMode::PersistentDaemon;
+    let ocr = Arc::new(OcrEngine::new(ocr_cfg));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
@@ -104,7 +101,6 @@ pub fn build_router(cfg: &AppConfig) -> (Router, Arc<OcrEngine>) {
         started_at: Instant::now(),
         max_file_bytes: cfg.max_file_bytes,
         max_pdf_pages: cfg.max_pdf_pages,
-        compute_label: format!("CPU ({}, {} cores)", std::env::consts::ARCH, cpus),
         active_jobs: AtomicUsize::new(0),
         job_semaphore: Semaphore::new(cfg.max_concurrent),
         ocr: Arc::clone(&ocr),
@@ -148,6 +144,27 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+
+    // Apply optional Linux Landlock + W^X seccomp-bpf self-sandbox AFTER binding the socket
+    // so `allow_bind_tcp = false` stays locked down while `lib_dir` permits lazy `dlopen`.
+    if cfg.sandbox_mode != squiz_hw::SandboxMode::Off {
+        let mut policy = squiz_hw::SandboxPolicy::standard(cfg.sandbox_mode)
+            .allow_rx(&cfg.ocr_cfg.lib_dir)
+            .allow_ro(&cfg.ocr_cfg.models_dir)
+            .allow_tcp_ports([80, 443]);
+        if cfg!(feature = "gpu")
+            && cfg.ocr_cfg.execution_provider != crate::ocr_engine::ExecutionProviderChoice::Cpu
+        {
+            policy = policy.enforce_wx_seccomp(false);
+        }
+        let status = squiz_hw::apply_sandbox(&policy)
+            .map_err(|e| format!("Failed applying kernel sandbox: {e}"))?;
+        eprintln!(
+            "[squiz] Kernel sandbox active (landlock_abi={}, seccomp_wx={})",
+            status.landlock_abi, status.seccomp_wx
+        );
+    }
+
     eprintln!("[squiz] Rust OCR engine listening on http://{addr}");
 
     axum::serve(listener, app)
@@ -184,7 +201,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         status: "online",
         service: "squiz.service",
         engine: "Rust (PDFium + PP-OCRv4/v5 Rotated-Quad OCR + XY-Cut Layout + Office/Email/HTML)",
-        compute: state.compute_label.clone(),
+        compute: state.ocr.compute_label(),
         max_file_bytes: state.max_file_bytes,
         max_pdf_pages: state.max_pdf_pages,
         uptime_seconds: uptime,

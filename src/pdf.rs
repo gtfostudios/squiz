@@ -32,7 +32,7 @@ pub struct PdfEngine {
     max_pdf_pages: usize,
     ocr_dpi: u16,
     ocr_engine: Arc<OcrEngine>,
-    tx: OnceLock<mpsc::Sender<PdfRequest>>,
+    tx: OnceLock<Result<mpsc::Sender<PdfRequest>, String>>,
 }
 
 impl PdfEngine {
@@ -53,8 +53,8 @@ impl PdfEngine {
         }
     }
 
-    fn sender(&self) -> &mpsc::Sender<PdfRequest> {
-        self.tx.get_or_init(|| {
+    fn sender(&self) -> Result<&mpsc::Sender<PdfRequest>, OcrError> {
+        let res = self.tx.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<PdfRequest>();
             let lib_dir = self.lib_dir.clone();
             let max_pdf_pages = self.max_pdf_pages;
@@ -91,9 +91,10 @@ impl PdfEngine {
                         let _ = req.reply.send(res);
                     }
                 })
-                .unwrap_or_else(|e| panic!("failed spawning pdfium worker thread: {e}"));
-            tx
-        })
+                .map_err(|e| format!("failed spawning pdfium worker thread: {e}"))?;
+            Ok(tx)
+        });
+        res.as_ref().map_err(|e| OcrError::internal(e.clone()))
     }
 
     pub fn convert_pdf_bytes(
@@ -105,7 +106,7 @@ impl PdfEngine {
         include_boxes: bool,
     ) -> Result<ConversionResult, OcrError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.sender()
+        self.sender()?
             .send(PdfRequest {
                 raw,
                 mode,
@@ -378,16 +379,45 @@ fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, OcrError> {
     let target_w = ((page.width().value * scale).round() as i32).clamp(64, 3200);
     let target_h = ((page.height().value * scale).round() as i32).clamp(64, 3200);
 
+    // Render directly into 3-byte RGB8 (BGR + reverse_byte_order) to avoid the
+    // BGRA -> RGBA -> RGB8 triple-allocation (~51 MiB transient churn per 220 DPI A4 page).
     let render_cfg = PdfRenderConfig::new()
         .set_target_width(target_w)
         .set_maximum_height(target_h)
+        .set_format(PdfBitmapFormat::BGR)
+        .set_reverse_byte_order(true)
         .render_form_data(true)
         .render_annotations(true);
 
     let bitmap = page
         .render_with_config(&render_cfg)
         .map_err(|e| OcrError::internal(format!("PDFium rasterize error: {e}")))?;
-    Ok(bitmap.as_image().into_rgb8())
+    let w = bitmap.width() as u32;
+    let h = bitmap.height() as u32;
+    if w == 0 || h == 0 {
+        return Err(OcrError::internal("PDFium returned empty bitmap"));
+    }
+
+    let raw = bitmap.as_raw_bytes();
+    let row_bytes = (w as usize) * 3;
+    let stride = raw.len() / (h as usize);
+    if stride == row_bytes && raw.len() == row_bytes * (h as usize) {
+        // Zero-copy fast path when PDFium's 4-byte aligned stride matches width * 3
+        RgbImage::from_raw(w, h, raw)
+            .ok_or_else(|| OcrError::internal("Failed constructing zero-copy RGB bitmap"))
+    } else if stride >= row_bytes && raw.len() >= stride * (h as usize) {
+        // Strip 1..=3 alignment pad bytes per row in a single tight pass
+        let mut packed = Vec::with_capacity(row_bytes * (h as usize));
+        for y in 0..(h as usize) {
+            let start = y * stride;
+            packed.extend_from_slice(&raw[start..start + row_bytes]);
+        }
+        RgbImage::from_raw(w, h, packed)
+            .ok_or_else(|| OcrError::internal("Failed constructing packed RGB bitmap"))
+    } else {
+        // Safe fallback if a PDFium build ignores BGR format
+        Ok(bitmap.as_image().into_rgb8())
+    }
 }
 
 #[derive(Debug)]

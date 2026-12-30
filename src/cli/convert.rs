@@ -161,7 +161,10 @@ fn run_batch_convert_dir(
         .max(1)
         .min(files.len().max(1));
 
-    let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
+    let mut batch_ocr_cfg = cfg.ocr_cfg.clone();
+    batch_ocr_cfg.lifecycle = squiz_hw::LifecycleMode::OneShotCli;
+    batch_ocr_cfg.expected_frames = files.len().min(u32::MAX as usize) as u32;
+    let ocr = Arc::new(OcrEngine::new(batch_ocr_cfg));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,

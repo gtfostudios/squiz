@@ -9,7 +9,29 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::ocr_engine::OcrEngineConfig;
+use crate::config_audit::audit_toml_keys;
+use crate::config_paths::discover_config_file;
+use crate::ocr_engine::{ExecutionProviderChoice, OcrEngineConfig, QuantizedPolicy};
+use squiz_hw::{LifecycleMode, SandboxMode};
+
+const KNOWN_CONFIG_KEYS: &[&str] = &[
+    "server.host",
+    "server.port",
+    "paths.lib_dir",
+    "paths.models_dir",
+    "limits.max_file_bytes",
+    "limits.max_pdf_pages",
+    "limits.max_concurrent",
+    "ocr.threads",
+    "ocr.dpi",
+    "ocr.det_limit_side",
+    "ocr.use_angle_cls",
+    "ocr.idle_unload_secs",
+    "ocr.prefer_quantized",
+    "ocr.quantized",
+    "ocr.execution_provider",
+    "security.sandbox",
+];
 
 pub const DEFAULT_SYSTEM_CONFIG: &str = "/etc/squiz/config.toml";
 pub const DEFAULT_LIB_DIR: &str = "/opt/squiz/lib";
@@ -22,6 +44,22 @@ pub struct FileConfig {
     pub paths: PathsConfig,
     pub limits: LimitsConfig,
     pub ocr: OcrSectionConfig,
+    pub security: SecuritySectionConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecuritySectionConfig {
+    /// Kernel confinement mode for `serve`/`mcp` ("off", "auto", or "strict").
+    pub sandbox: String,
+}
+
+impl Default for SecuritySectionConfig {
+    fn default() -> Self {
+        Self {
+            sandbox: "off".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +93,8 @@ pub struct OcrSectionConfig {
     pub use_angle_cls: bool,
     pub idle_unload_secs: u64,
     pub prefer_quantized: bool,
+    pub quantized: String,
+    pub execution_provider: String,
 }
 
 impl Default for ServerConfig {
@@ -90,13 +130,18 @@ impl Default for OcrSectionConfig {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        // Cap default ONNX intra-op pool at 8 threads: small PP-OCR CNNs regress 1.3x-2.2x
+        // from thread-barrier contention on 16-32+ logical-core/hybrid CPUs; explicit
+        // `ocr.threads` / `SQUIZ_THREADS` can still override upward.
         Self {
-            threads: cpus.max(1),
+            threads: cpus.clamp(1, 8),
             dpi: 220,
             det_limit_side: 960,
             use_angle_cls: false,
             idle_unload_secs: 600,
             prefer_quantized: false,
+            quantized: "off".to_string(),
+            execution_provider: "auto".to_string(),
         }
     }
 }
@@ -110,7 +155,19 @@ pub struct AppConfig {
     pub ocr_dpi: u16,
     pub max_concurrent: usize,
     pub idle_unload_secs: u64,
+    pub sandbox_mode: SandboxMode,
     pub ocr_cfg: OcrEngineConfig,
+}
+
+fn parse_sandbox_mode(raw: &str) -> Result<SandboxMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "none" | "false" | "0" => Ok(SandboxMode::Off),
+        "auto" | "on" | "true" | "1" => Ok(SandboxMode::Auto),
+        "strict" => Ok(SandboxMode::Strict),
+        other => Err(format!(
+            "Invalid security.sandbox '{other}': expected one of off, auto, strict"
+        )),
+    }
 }
 
 impl AppConfig {
@@ -122,24 +179,35 @@ impl AppConfig {
         lib_dir_override: Option<&Path>,
         models_dir_override: Option<&Path>,
     ) -> Result<Self, String> {
-        let mut fc = if let Some(p) = config_path {
+        let cwd = std::env::current_dir().ok();
+        let mut fc = if let Some(source) =
+            discover_config_file("squiz", config_path, cwd.as_deref())
+        {
+            let p = source.path();
             let raw = std::fs::read_to_string(p)
                 .map_err(|e| format!("Failed reading config {}: {e}", p.display()))?;
+            for unk in audit_toml_keys(&raw, KNOWN_CONFIG_KEYS) {
+                if let Some(sugg) = unk.suggestion {
+                    eprintln!(
+                        "[squiz] Warning: unknown config key '{}' at {}:{} (did you mean '{}'?)",
+                        unk.path,
+                        p.display(),
+                        unk.line,
+                        sugg
+                    );
+                } else {
+                    eprintln!(
+                        "[squiz] Warning: unknown config key '{}' at {}:{}",
+                        unk.path,
+                        p.display(),
+                        unk.line
+                    );
+                }
+            }
             toml::from_str::<FileConfig>(&raw)
                 .map_err(|e| format!("Invalid TOML in {}: {e}", p.display()))?
         } else {
-            // Auto-discover ./squiz.toml or /etc/squiz/config.toml when present
-            let auto = [Path::new("squiz.toml"), Path::new(DEFAULT_SYSTEM_CONFIG)]
-                .into_iter()
-                .find(|p| p.is_file());
-            if let Some(p) = auto {
-                let raw = std::fs::read_to_string(p)
-                    .map_err(|e| format!("Failed reading config {}: {e}", p.display()))?;
-                toml::from_str::<FileConfig>(&raw)
-                    .map_err(|e| format!("Invalid TOML in {}: {e}", p.display()))?
-            } else {
-                FileConfig::default()
-            }
+            FileConfig::default()
         };
 
         // Apply environment variable overrides (`SQUIZ_*`, falling back to legacy `OCR_*`)
@@ -181,7 +249,14 @@ impl AppConfig {
             fc.ocr.use_angle_cls = matches!(v.as_str(), "1" | "true" | "yes" | "on");
         }
         if let Some(v) = env_opt2("SQUIZ_QUANTIZED", "OCR_QUANTIZED") {
+            fc.ocr.quantized = v.clone();
             fc.ocr.prefer_quantized = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Some(v) = env_opt2("SQUIZ_EXECUTION_PROVIDER", "SQUIZ_EP") {
+            fc.ocr.execution_provider = v;
+        }
+        if let Some(v) = env_opt("SQUIZ_SANDBOX") {
+            fc.security.sandbox = v;
         }
         if let Some(v) = env_usize_opt2("SQUIZ_IDLE_UNLOAD_SECS", "OCR_IDLE_UNLOAD_SECS") {
             fc.ocr.idle_unload_secs = v as u64;
@@ -233,6 +308,14 @@ impl AppConfig {
             }
         }
 
+        let execution_provider = ExecutionProviderChoice::parse(&fc.ocr.execution_provider)?;
+        let sandbox_mode = parse_sandbox_mode(&fc.security.sandbox)?;
+        let quantized_policy = if fc.ocr.prefer_quantized {
+            QuantizedPolicy::On
+        } else {
+            QuantizedPolicy::parse(&fc.ocr.quantized)
+        };
+
         Ok(Self {
             host: fc.server.host,
             port: fc.server.port,
@@ -241,6 +324,7 @@ impl AppConfig {
             ocr_dpi: fc.ocr.dpi.clamp(72, 600),
             max_concurrent: fc.limits.max_concurrent.max(1),
             idle_unload_secs: fc.ocr.idle_unload_secs,
+            sandbox_mode,
             ocr_cfg: OcrEngineConfig {
                 lib_dir,
                 models_dir,
@@ -249,6 +333,10 @@ impl AppConfig {
                 use_angle_cls: fc.ocr.use_angle_cls,
                 idle_unload_secs: fc.ocr.idle_unload_secs,
                 prefer_quantized: fc.ocr.prefer_quantized,
+                quantized_policy,
+                execution_provider,
+                lifecycle: LifecycleMode::OneShotCli,
+                expected_frames: 1,
             },
         })
     }
@@ -316,6 +404,17 @@ idle_unload_secs = 600
 
 # Opt-in to INT8 quantized models (`rec_int8.onnx` / `det_int8.onnx`) on VNNI/KleidiAI CPUs (default: false; FP32 is faster on stock ARM64).
 prefer_quantized = false
+
+# Smart INT8 policy ("off", "on", or "auto" = enable INT8 only when AVX-VNNI / AVX-512 is detected).
+quantized = "off"
+
+# ONNX Runtime execution provider ("auto", "cpu", "cuda", "xnnpack", "openvino").
+# "auto" obeys the Headless GPU Cold-Start Crossover Law: CPU SIMD for one-shot CLI, GPU/OpenVINO in persistent daemons.
+execution_provider = "auto"
+
+[security]
+# Optional Linux Landlock + W^X seccomp-bpf kernel self-sandbox for `serve` and `mcp` ("off", "auto", or "strict").
+sandbox = "off"
 "#
     .to_string()
 }

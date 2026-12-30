@@ -45,7 +45,26 @@ pub async fn run_mcp_stdio(cfg: AppConfig, raw_roots: Vec<PathBuf>) -> Result<()
         allowed_roots.push(canon);
     }
 
-    let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
+    if cfg.sandbox_mode != squiz_hw::SandboxMode::Off {
+        let mut policy = squiz_hw::SandboxPolicy::standard(cfg.sandbox_mode)
+            .allow_rx(&cfg.ocr_cfg.lib_dir)
+            .allow_ro(&cfg.ocr_cfg.models_dir)
+            .allow_tcp_ports([80, 443]);
+        for root in &allowed_roots {
+            policy = policy.allow_ro(root);
+        }
+        if cfg!(feature = "gpu")
+            && cfg.ocr_cfg.execution_provider != crate::ocr_engine::ExecutionProviderChoice::Cpu
+        {
+            policy = policy.enforce_wx_seccomp(false);
+        }
+        let _ = squiz_hw::apply_sandbox(&policy)
+            .map_err(|e| format!("Failed applying kernel sandbox: {e}"))?;
+    }
+
+    let mut ocr_cfg = cfg.ocr_cfg.clone();
+    ocr_cfg.lifecycle = squiz_hw::LifecycleMode::PersistentDaemon;
+    let ocr = Arc::new(OcrEngine::new(ocr_cfg));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,

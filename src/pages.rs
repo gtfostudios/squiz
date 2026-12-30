@@ -145,24 +145,37 @@ pub fn detect_extension(filename: &str, content_type: Option<&str>, raw: &[u8]) 
         match ct.as_str() {
             "text/html" | "application/xhtml+xml" => return ".html".to_string(),
             "application/pdf" => return ".pdf".to_string(),
+            "image/png" => return ".png".to_string(),
+            "image/jpeg" | "image/jpg" => return ".jpg".to_string(),
+            "image/webp" => return ".webp".to_string(),
+            "image/tiff" => return ".tiff".to_string(),
+            "image/gif" => return ".gif".to_string(),
+            "image/bmp" | "image/x-ms-bmp" => return ".bmp".to_string(),
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
                 return ".docx".to_string()
             }
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
                 return ".xlsx".to_string()
             }
+            "application/vnd.ms-excel" => return ".xls".to_string(),
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
                 return ".pptx".to_string()
             }
+            "application/vnd.oasis.opendocument.text" => return ".odt".to_string(),
+            "application/vnd.oasis.opendocument.spreadsheet" => return ".ods".to_string(),
+            "application/vnd.oasis.opendocument.presentation" => return ".odp".to_string(),
+            "application/epub+zip" => return ".epub".to_string(),
+            "application/zip" | "application/x-zip-compressed" => return ".zip".to_string(),
+            "application/rtf" | "text/rtf" => return ".rtf".to_string(),
+            "message/rfc822" => return ".eml".to_string(),
             "text/csv" => return ".csv".to_string(),
             "text/tab-separated-values" => return ".tsv".to_string(),
-            _ => {
-                if let Some(exts) = mime_guess::get_mime_extensions_str(&ct) {
-                    if let Some(first) = exts.first() {
-                        return format!(".{}", first.to_ascii_lowercase());
-                    }
-                }
-            }
+            "application/json" | "text/json" => return ".json".to_string(),
+            "application/xml" | "text/xml" => return ".xml".to_string(),
+            "text/markdown" | "text/x-markdown" => return ".md".to_string(),
+            "application/yaml" | "text/yaml" | "application/x-yaml" => return ".yaml".to_string(),
+            "text/plain" => return ".txt".to_string(),
+            _ => {}
         }
     }
 

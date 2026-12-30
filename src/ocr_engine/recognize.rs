@@ -3,7 +3,7 @@
 use fast_image_resize as fr;
 use image::RgbImage;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 
 use super::warp::resize_rgb_into;
 use super::{ScratchBuffers, CLS_IMG_H, CLS_IMG_W, CLS_THRESH, REC_IMG_H, REC_MAX_W};
@@ -19,7 +19,12 @@ pub(crate) fn run_angle_cls(
 
     for chunk in crops.chunks_mut(CLS_BATCH) {
         let bs = chunk.len();
-        let mut data = vec![0.0f32; bs * 3 * hw];
+        let tensor_len = bs * 3 * hw;
+        if scratch.tensor_buf.len() < tensor_len {
+            scratch.tensor_buf.resize(tensor_len, 0.0);
+        }
+        let data = &mut scratch.tensor_buf[..tensor_len];
+        data.fill(0.0);
 
         for (b, (_, crop)) in chunk.iter().enumerate() {
             let ratio = crop.width() as f32 / crop.height().max(1) as f32;
@@ -33,21 +38,31 @@ pub(crate) fn run_angle_cls(
                 fr::FilterType::Bilinear,
             )?;
             let base = b * 3 * hw;
-
+            let (ch_b, rest) = data[base..base + 3 * hw].split_at_mut(hw);
+            let (ch_g, ch_r) = rest.split_at_mut(hw);
+            const NORM_SCALE: [f32; 3] = [2.0 / 255.0; 3];
+            const NORM_BIAS: [f32; 3] = [-1.0; 3];
+            let rw = resized_w as usize;
+            let cw = CLS_IMG_W as usize;
             for y in 0..CLS_IMG_H as usize {
-                let src_row = &raw[y * resized_w as usize * 3..(y + 1) * resized_w as usize * 3];
-                let dst_row = y * CLS_IMG_W as usize;
-                for (x, px) in src_row.chunks_exact(3).enumerate() {
-                    let dst_idx = dst_row + x;
-                    data[base + dst_idx] = px[2] as f32 * (2.0 / 255.0) - 1.0;
-                    data[base + hw + dst_idx] = px[1] as f32 * (2.0 / 255.0) - 1.0;
-                    data[base + 2 * hw + dst_idx] = px[0] as f32 * (2.0 / 255.0) - 1.0;
-                }
+                let src_row = &raw[y * rw * 3..(y + 1) * rw * 3];
+                let dst_row = y * cw;
+                squiz_hw::rgb_u8_to_bgr_nchw_f32(
+                    src_row,
+                    &mut ch_b[dst_row..dst_row + rw],
+                    &mut ch_g[dst_row..dst_row + rw],
+                    &mut ch_r[dst_row..dst_row + rw],
+                    NORM_SCALE,
+                    NORM_BIAS,
+                );
             }
         }
 
-        let tensor = Tensor::from_array(([bs, 3, CLS_IMG_H as usize, CLS_IMG_W as usize], data))
-            .map_err(|e| OcrError::internal(format!("Cls tensor error: {e}")))?;
+        let tensor = TensorRef::from_array_view((
+            [bs, 3, CLS_IMG_H as usize, CLS_IMG_W as usize],
+            &*data,
+        ))
+        .map_err(|e| OcrError::internal(format!("Cls tensor error: {e}")))?;
         let outputs = cls
             .run(ort::inputs!["x" => tensor])
             .map_err(|e| OcrError::internal(format!("Cls inference error: {e}")))?;
@@ -112,7 +127,12 @@ pub(crate) fn run_recognition(
         let batch_max_w = batch.iter().map(|&(_, tw)| tw).max().unwrap_or(32).max(32);
         let pad_w = batch_max_w.div_ceil(4) * 4;
         let hw = (pad_w as usize) * (REC_IMG_H as usize);
-        let mut data = vec![0.0f32; bs * 3 * hw];
+        let tensor_len = bs * 3 * hw;
+        if scratch.tensor_buf.len() < tensor_len {
+            scratch.tensor_buf.resize(tensor_len, 0.0);
+        }
+        let data = &mut scratch.tensor_buf[..tensor_len];
+        data.fill(0.0);
 
         for (b, &(ci, tw)) in batch.iter().enumerate() {
             let crop = &crops[ci].1;
@@ -125,21 +145,31 @@ pub(crate) fn run_recognition(
                 fr::FilterType::Bilinear,
             )?;
             let base = b * 3 * hw;
-
+            let (ch_b, rest) = data[base..base + 3 * hw].split_at_mut(hw);
+            let (ch_g, ch_r) = rest.split_at_mut(hw);
+            const NORM_SCALE: [f32; 3] = [2.0 / 255.0; 3];
+            const NORM_BIAS: [f32; 3] = [-1.0; 3];
+            let tw_u = tw as usize;
+            let pw_u = pad_w as usize;
             for y in 0..REC_IMG_H as usize {
-                let src_row = &raw[y * tw as usize * 3..(y + 1) * tw as usize * 3];
-                let row_dst = y * pad_w as usize;
-                for (x, px) in src_row.chunks_exact(3).enumerate() {
-                    let d = row_dst + x;
-                    data[base + d] = px[2] as f32 * (2.0 / 255.0) - 1.0;
-                    data[base + hw + d] = px[1] as f32 * (2.0 / 255.0) - 1.0;
-                    data[base + 2 * hw + d] = px[0] as f32 * (2.0 / 255.0) - 1.0;
-                }
+                let src_row = &raw[y * tw_u * 3..(y + 1) * tw_u * 3];
+                let row_dst = y * pw_u;
+                squiz_hw::rgb_u8_to_bgr_nchw_f32(
+                    src_row,
+                    &mut ch_b[row_dst..row_dst + tw_u],
+                    &mut ch_g[row_dst..row_dst + tw_u],
+                    &mut ch_r[row_dst..row_dst + tw_u],
+                    NORM_SCALE,
+                    NORM_BIAS,
+                );
             }
         }
 
-        let tensor = Tensor::from_array(([bs, 3, REC_IMG_H as usize, pad_w as usize], data))
-            .map_err(|e| OcrError::internal(format!("Rec tensor error: {e}")))?;
+        let tensor = TensorRef::from_array_view((
+            [bs, 3, REC_IMG_H as usize, pad_w as usize],
+            &*data,
+        ))
+        .map_err(|e| OcrError::internal(format!("Rec tensor error: {e}")))?;
         let outputs = rec
             .run(ort::inputs!["x" => tensor])
             .map_err(|e| OcrError::internal(format!("Rec inference error: {e}")))?;
@@ -180,14 +210,7 @@ fn ctc_greedy_decode(
 
     for t in 0..seq_len {
         let row = &sample[t * num_classes..(t + 1) * num_classes];
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (c, &v) in row.iter().enumerate() {
-            if v > best_val {
-                best_val = v;
-                best_idx = c;
-            }
-        }
+        let (best_idx, best_val) = squiz_hw::argmax_f32(row).unwrap_or((0, f32::NEG_INFINITY));
         if best_idx != 0 && best_idx != prev_idx && best_idx < vocab.len() {
             out.push_str(&vocab[best_idx]);
             conf_sum += best_val;

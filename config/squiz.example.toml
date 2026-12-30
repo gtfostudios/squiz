@@ -34,7 +34,7 @@ max_pdf_pages = 120
 max_concurrent = 2
 
 [ocr]
-# Intra-op CPU threads for ONNX Runtime inference (default: 4 or host CPU count).
+# Intra-op CPU threads for ONNX Runtime inference (default: min(host CPUs, 8)).
 threads = 4
 
 # Rasterization DPI when OCRing scanned PDF pages (220 is sharp & fast; 300 for tiny print).
@@ -51,3 +51,14 @@ idle_unload_secs = 600
 
 # Opt-in to INT8 quantized models (`rec_int8.onnx` / `det_int8.onnx`) on VNNI/KleidiAI CPUs (default: false; FP32 is faster on stock ARM64).
 prefer_quantized = false
+
+# Smart INT8 policy ("off", "on", or "auto" = enable INT8 only when AVX-VNNI / AVX-512 is detected).
+quantized = "off"
+
+# ONNX Runtime execution provider ("auto", "cpu", "cuda", "xnnpack", "openvino").
+# "auto" obeys the Headless GPU Cold-Start Crossover Law: CPU SIMD for one-shot CLI, GPU/OpenVINO in persistent daemons.
+execution_provider = "auto"
+
+[security]
+# Optional Linux Landlock + W^X seccomp-bpf kernel self-sandbox for `serve` and `mcp` ("off", "auto", or "strict").
+sandbox = "off"

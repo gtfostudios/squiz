@@ -1,7 +1,13 @@
 //! `squiz` library crate — embeddable Rust local OCR and document-to-Markdown engine.
 
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod config;
+#[allow(dead_code)]
+pub(crate) mod config_audit;
+#[allow(dead_code)]
+pub(crate) mod config_paths;
 pub mod fetcher;
 pub mod html;
 pub mod layout;

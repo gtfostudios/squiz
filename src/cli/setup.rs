@@ -1,8 +1,9 @@
 //! Runtime downloader for pinned ONNX Runtime, PDFium, and PP-OCRv4/v5 language models
 //! with SHA-256 verification before extracting or writing to disk.
 
-use flate2::read::GzDecoder;
-use std::io::Read;
+use bytes::BytesMut;
+use sqwsh::http::{HttpDecodeLimits, HttpDecoder, HttpEncoding};
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -98,7 +99,7 @@ pub fn build_setup_plan(arch: &str, lang: &str) -> Result<SetupPlan, String> {
         DownloadSpec {
             name: "cls.onnx",
             url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv3/ch_ppocr_mobile_v2.0_cls_train.onnx".to_string(),
-            sha256: Some("e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c"),
+            sha256: Some("70581b300b83babd9e0dd1d7d74c5b006869e8796da277a70c2e405bf9d77c82"),
         },
         DownloadSpec {
             name: "dict.txt",
@@ -296,8 +297,25 @@ fn extract_so_from_tgz(
     dest_dir: &Path,
     dest_filename: &str,
 ) -> Result<(), String> {
-    let gz = GzDecoder::new(tgz_bytes);
-    let mut archive = tar::Archive::new(gz);
+    // Bomb-capped gzip decompression via `sqwsh` (uses `zlib-rs` with hardware CRC/CLMUL)
+    let limits = HttpDecodeLimits {
+        max_output_bytes: 256 * 1024 * 1024,
+        max_ratio: 100.0,
+        ratio_grace_bytes: 16 * 1024 * 1024,
+    };
+    let mut decoder = HttpDecoder::new(HttpEncoding::Gzip, limits)
+        .map_err(|e| format!("Failed initializing gzip decoder: {e}"))?;
+    let mut tar_bytes = BytesMut::with_capacity(tgz_bytes.len().saturating_mul(2));
+    for chunk in tgz_bytes.chunks(64 * 1024) {
+        decoder
+            .push_chunk(chunk, &mut tar_bytes)
+            .map_err(|e| format!("Failed decompressing tar.gz archive: {e}"))?;
+    }
+    decoder
+        .finish(&mut tar_bytes)
+        .map_err(|e| format!("Failed finishing tar.gz decompression: {e}"))?;
+
+    let mut archive = tar::Archive::new(Cursor::new(tar_bytes.as_ref()));
     let entries = archive
         .entries()
         .map_err(|e| format!("Failed reading tar.gz entries: {e}"))?;

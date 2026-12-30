@@ -89,8 +89,58 @@ pub(crate) fn resize_rgb_into<'a>(
     Ok(buf.as_slice())
 }
 
-/// Extract a rectified horizontal RGB crop from an oriented 4-point quad using bilinear sampling.
-/// Falls back to a fast direct axis-aligned crop when the box is nearly horizontal (< ~2 deg tilt).
+/// Extract a rectified horizontal RGB crop sized directly for recognition (`target_h`) when
+/// tilted, fusing perspective warp + height-48 resize (+ 90 deg CCW rotation for tall vertical
+/// strips) into a single bilinear sampling pass with Q16.16 fixed-point DDA stepping.
+/// Falls back to a fast direct axis-aligned crop when nearly horizontal (< ~2 deg tilt).
+pub(crate) fn extract_quad_crop_for_rec(
+    img: &RgbImage,
+    q: &OrientedQuad,
+    target_h: u32,
+    max_w: u32,
+) -> Option<RgbImage> {
+    let [tl, tr, br, bl] = q.pts;
+    let quad_w = dist(tl, tr).max(dist(bl, br));
+    let quad_h = dist(tl, bl).max(dist(tr, br));
+    if quad_w < 2.0 || quad_h < 2.0 {
+        return None;
+    }
+
+    // Fast path for axis-aligned horizontal boxes (< ~2 deg tilt avoids bilinear warp)
+    let dy_top = (tr.1 - tl.1).abs();
+    let dx_top = (tr.0 - tl.0).abs().max(1.0);
+    if dy_top / dx_top < 0.035 && (bl.0 - tl.0).abs() / (bl.1 - tl.1).abs().max(1.0) < 0.035 {
+        let x1 = (q.x1.floor() as i32 - 2).clamp(0, img.width() as i32 - 1) as u32;
+        let y1 = (q.y1.floor() as i32 - 2).clamp(0, img.height() as i32 - 1) as u32;
+        let x2 = (q.x2.ceil() as i32 + 2).clamp(1, img.width() as i32) as u32;
+        let y2 = (q.y2.ceil() as i32 + 2).clamp(1, img.height() as i32) as u32;
+        if x2 <= x1 + 1 || y2 <= y1 + 1 {
+            return None;
+        }
+        let mut crop = image::imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image();
+        if crop.height() as f32 >= crop.width() as f32 * 1.5 {
+            crop = image::imageops::rotate270(&crop);
+        }
+        return Some(crop);
+    }
+
+    // Fuse 90 deg CCW rotation for tall vertical strips directly into the corner ordering
+    // (avoids allocating and copying a separate `rotate270` buffer)
+    let (c_tl, c_tr, c_br, c_bl, eff_w, eff_h) = if quad_h >= quad_w * 1.5 {
+        (tr, br, bl, tl, quad_h, quad_w)
+    } else {
+        (tl, tr, br, bl, quad_w, quad_h)
+    };
+
+    // Fuse resize to `target_h` so `run_recognition` hits its zero-copy pass-through
+    let dst_h = target_h.max(2);
+    let dst_w = ((dst_h as f32 * (eff_w / eff_h)).ceil() as u32).clamp(16, max_w);
+    bilinear_warp_quad(img, [c_tl, c_tr, c_br, c_bl], dst_w, dst_h)
+}
+
+/// Extract a rectified horizontal RGB crop at its native quad dimensions using Q16.16 fixed-point
+/// bilinear sampling.
+#[allow(dead_code)]
 pub(crate) fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbImage> {
     let [tl, tr, br, bl] = q.pts;
     let dst_w = dist(tl, tr).max(dist(bl, br)).round() as u32;
@@ -99,7 +149,6 @@ pub(crate) fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbI
         return None;
     }
 
-    // Fast path for axis-aligned horizontal boxes (< ~2 deg tilt avoids bilinear resampling)
     let dy_top = (tr.1 - tl.1).abs();
     let dx_top = (tr.0 - tl.0).abs().max(1.0);
     if dy_top / dx_top < 0.035 && (bl.0 - tl.0).abs() / (bl.1 - tl.1).abs().max(1.0) < 0.035 {
@@ -113,23 +162,41 @@ pub(crate) fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbI
         return Some(image::imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image());
     }
 
-    // Bilinear quad-to-rectangle warp: P(u, v) = (1-v)*((1-u)*tl + u*tr) + v*((1-u)*bl + u*br)
-    // Exact for any affine / rotated rectangle and avoids matrix singularities.
+    bilinear_warp_quad(img, [tl, tr, br, bl], dst_w, dst_h)
+}
+
+/// Bilinear quad-to-rectangle warp using Q16.16 fixed-point DDA stepping and hoisted interior
+/// bounds checks (eliminates per-pixel `floor()`, `clamp()`, and float round-trips).
+fn bilinear_warp_quad(
+    img: &RgbImage,
+    corners: [(f32, f32); 4],
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<RgbImage> {
+    let [tl, tr, br, bl] = corners;
     let src_w = img.width() as i32;
     let src_h = img.height() as i32;
+    if src_w < 1 || src_h < 1 || dst_w < 2 || dst_h < 2 {
+        return None;
+    }
+    let src_w_u = src_w as usize;
     let src_raw = img.as_raw();
-    let mut dst_buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
+    let dst_w_u = dst_w as usize;
+    let mut dst_buf = vec![0u8; dst_w_u * (dst_h as usize) * 3];
 
-    let inv_w = if dst_w > 1 {
-        1.0 / (dst_w - 1) as f32
-    } else {
-        0.0
-    };
-    let inv_h = if dst_h > 1 {
-        1.0 / (dst_h - 1) as f32
-    } else {
-        0.0
-    };
+    // Check if all 4 corners stay strictly inside `[0, src_w - 2] x [0, src_h - 2]`
+    // (convexity of the bilinear patch guarantees every interior sample needs zero clamping)
+    let max_safe_x = (src_w - 2).max(0) as f32;
+    let max_safe_y = (src_h - 2).max(0) as f32;
+    let all_interior = src_w >= 2
+        && src_h >= 2
+        && corners.iter().all(|&(x, y)| {
+            x >= 0.0 && y >= 0.0 && x < max_safe_x && y < max_safe_y
+        });
+
+    let inv_w = 1.0 / (dst_w - 1) as f32;
+    let inv_h = 1.0 / (dst_h - 1) as f32;
+    const SCALE_FP: f64 = 65536.0;
 
     for y in 0..dst_h {
         let v = y as f32 * inv_h;
@@ -138,52 +205,106 @@ pub(crate) fn extract_quad_crop(img: &RgbImage, q: &OrientedQuad) -> Option<RgbI
         let ly = omv * tl.1 + v * bl.1;
         let rx = omv * tr.0 + v * br.0;
         let ry = omv * tr.1 + v * br.1;
-        let row_off = (y as usize) * (dst_w as usize) * 3;
 
-        for x in 0..dst_w {
-            let u = x as f32 * inv_w;
-            let sx = lx + u * (rx - lx);
-            let sy = ly + u * (ry - ly);
+        let mut sx_fp = (lx as f64 * SCALE_FP).round() as i64;
+        let mut sy_fp = (ly as f64 * SCALE_FP).round() as i64;
+        let dx_fp = (((rx - lx) * inv_w) as f64 * SCALE_FP).round() as i64;
+        let dy_fp = (((ry - ly) * inv_w) as f64 * SCALE_FP).round() as i64;
 
-            let x0 = sx.floor() as i32;
-            let y0 = sy.floor() as i32;
-            let fx = sx - x0 as f32;
-            let fy = sy - y0 as f32;
+        let row_dst = &mut dst_buf[(y as usize) * dst_w_u * 3..(y as usize + 1) * dst_w_u * 3];
 
-            let cx0 = x0.clamp(0, src_w - 1) as usize;
-            let cx1 = (x0 + 1).clamp(0, src_w - 1) as usize;
-            let cy0 = y0.clamp(0, src_h - 1) as usize;
-            let cy1 = (y0 + 1).clamp(0, src_h - 1) as usize;
+        if all_interior {
+            // Fast path: branchless integer fixed-point bilinear blend (8-bit weights, 0..=256)
+            for x in 0..dst_w_u {
+                let x0 = (sx_fp >> 16) as usize;
+                let y0 = (sy_fp >> 16) as usize;
+                let fx = ((sx_fp >> 8) & 0xFF) as u32;
+                let fy = ((sy_fp >> 8) & 0xFF) as u32;
+                let omx = 256 - fx;
+                let omy = 256 - fy;
 
-            let i00 = (cy0 * src_w as usize + cx0) * 3;
-            let i10 = (cy0 * src_w as usize + cx1) * 3;
-            let i01 = (cy1 * src_w as usize + cx0) * 3;
-            let i11 = (cy1 * src_w as usize + cx1) * 3;
+                let w00 = omx * omy;
+                let w10 = fx * omy;
+                let w01 = omx * fy;
+                let w11 = fx * fy;
 
-            let w00 = (1.0 - fx) * (1.0 - fy);
-            let w10 = fx * (1.0 - fy);
-            let w01 = (1.0 - fx) * fy;
-            let w11 = fx * fy;
+                let i00 = (y0 * src_w_u + x0) * 3;
+                let i10 = i00 + 3;
+                let i01 = i00 + src_w_u * 3;
+                let i11 = i01 + 3;
 
-            let d = row_off + (x as usize) * 3;
-            dst_buf[d] = (src_raw[i00] as f32 * w00
-                + src_raw[i10] as f32 * w10
-                + src_raw[i01] as f32 * w01
-                + src_raw[i11] as f32 * w11)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            dst_buf[d + 1] = (src_raw[i00 + 1] as f32 * w00
-                + src_raw[i10 + 1] as f32 * w10
-                + src_raw[i01 + 1] as f32 * w01
-                + src_raw[i11 + 1] as f32 * w11)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            dst_buf[d + 2] = (src_raw[i00 + 2] as f32 * w00
-                + src_raw[i10 + 2] as f32 * w10
-                + src_raw[i01 + 2] as f32 * w01
-                + src_raw[i11 + 2] as f32 * w11)
-                .round()
-                .clamp(0.0, 255.0) as u8;
+                let d = x * 3;
+                row_dst[d] = ((u32::from(src_raw[i00]) * w00
+                    + u32::from(src_raw[i10]) * w10
+                    + u32::from(src_raw[i01]) * w01
+                    + u32::from(src_raw[i11]) * w11
+                    + 32768)
+                    >> 16) as u8;
+                row_dst[d + 1] = ((u32::from(src_raw[i00 + 1]) * w00
+                    + u32::from(src_raw[i10 + 1]) * w10
+                    + u32::from(src_raw[i01 + 1]) * w01
+                    + u32::from(src_raw[i11 + 1]) * w11
+                    + 32768)
+                    >> 16) as u8;
+                row_dst[d + 2] = ((u32::from(src_raw[i00 + 2]) * w00
+                    + u32::from(src_raw[i10 + 2]) * w10
+                    + u32::from(src_raw[i01 + 2]) * w01
+                    + u32::from(src_raw[i11 + 2]) * w11
+                    + 32768)
+                    >> 16) as u8;
+
+                sx_fp += dx_fp;
+                sy_fp += dy_fp;
+            }
+        } else {
+            let max_x = src_w - 1;
+            let max_y = src_h - 1;
+            for x in 0..dst_w_u {
+                let x0 = (sx_fp >> 16) as i32;
+                let y0 = (sy_fp >> 16) as i32;
+                let fx = ((sx_fp >> 8) & 0xFF) as u32;
+                let fy = ((sy_fp >> 8) & 0xFF) as u32;
+                let omx = 256 - fx;
+                let omy = 256 - fy;
+
+                let cx0 = x0.clamp(0, max_x) as usize;
+                let cx1 = (x0 + 1).clamp(0, max_x) as usize;
+                let cy0 = y0.clamp(0, max_y) as usize;
+                let cy1 = (y0 + 1).clamp(0, max_y) as usize;
+
+                let w00 = omx * omy;
+                let w10 = fx * omy;
+                let w01 = omx * fy;
+                let w11 = fx * fy;
+
+                let i00 = (cy0 * src_w_u + cx0) * 3;
+                let i10 = (cy0 * src_w_u + cx1) * 3;
+                let i01 = (cy1 * src_w_u + cx0) * 3;
+                let i11 = (cy1 * src_w_u + cx1) * 3;
+
+                let d = x * 3;
+                row_dst[d] = ((u32::from(src_raw[i00]) * w00
+                    + u32::from(src_raw[i10]) * w10
+                    + u32::from(src_raw[i01]) * w01
+                    + u32::from(src_raw[i11]) * w11
+                    + 32768)
+                    >> 16) as u8;
+                row_dst[d + 1] = ((u32::from(src_raw[i00 + 1]) * w00
+                    + u32::from(src_raw[i10 + 1]) * w10
+                    + u32::from(src_raw[i01 + 1]) * w01
+                    + u32::from(src_raw[i11 + 1]) * w11
+                    + 32768)
+                    >> 16) as u8;
+                row_dst[d + 2] = ((u32::from(src_raw[i00 + 2]) * w00
+                    + u32::from(src_raw[i10 + 2]) * w10
+                    + u32::from(src_raw[i01 + 2]) * w01
+                    + u32::from(src_raw[i11 + 2]) * w11
+                    + 32768)
+                    >> 16) as u8;
+
+                sx_fp += dx_fp;
+                sy_fp += dy_fp;
+            }
         }
     }
 
