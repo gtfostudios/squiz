@@ -3,10 +3,10 @@ members = [".", "crates/squiz-hw"]
 
 [package]
 name = "squiz"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 rust-version = "1.82"
-description = "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5 + PDFium + Office/HTML)"
+description = "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5/v6 + PDFium + Office/HTML)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gtfostudios/squiz"
 readme = "README.md"

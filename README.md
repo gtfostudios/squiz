@@ -4,7 +4,7 @@ A standalone, privacy-first Rust OCR and document-to-Markdown engine. Point `squ
 
 Named after the Australian slang *"have a squiz"* (take a close look).
 
-**Current status:** Pre-1.0 (`v0.4.7`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.4.8`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Commands & API](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -18,7 +18,7 @@ We built `squiz` around three practical goals:
 
 - **Tiny idle footprint:** Dynamically load ONNX Runtime (`libonnxruntime.so`) and PDFium (`libpdfium.so`) only when needed, disable ONNX CPU arena hoarding, and automatically unload idle ONNX sessions after a configurable timeout (`idle_unload_secs = 600`).
 - **100% local and private:** Zero cloud OCR APIs. Documents, invoices, and scans never leave your machine.
-- **Broad format coverage in pure Rust:** Handle Office docs, e-books, spreadsheets, HTML, and plain text natively, falling back to PDFium and PP-OCRv4/v5 ONNX inference for PDFs and images.
+- **Broad format coverage in pure Rust:** Handle Office docs, e-books, spreadsheets, HTML, and plain text natively, falling back to PDFium and PP-OCRv4/v5/v6 ONNX inference for PDFs and images.
 
 ---
 
@@ -38,7 +38,7 @@ Measured on a Raspberry Pi 5 (ARM Cortex-A76 `aarch64`, 4 cores, Linux 7.0) and 
 | DOCX / PPTX / EPUB / EML / CSV / HTML | 764 to 1,456 ms / 103 MiB | **4.2 to 6.0 ms / 5.9 to 6.8 MiB** | **1.4 to 1.5 ms / 6.7 to 7.7 MiB** |
 | 30-file mixed batch (`-j 4` cold / cached) | ~25 s cold CLI | **8.7 ms cold / 6.1 ms cached** | **2.9 ms cold / 1.9 ms cached** |
 
-*(One honest trade-off: `squiz` runs CPU-only ONNX Runtime by default and uses geometric column clustering rather than a heavy neural table-transformer model. Wide-gutter native PDF tables can be split by multi-column XY-Cut unless you pass `--single-column`, and dense academic papers with nested LaTeX math still favor GPU VLM or TableFormer pipelines.)*
+*(One honest trade-off: `squiz` runs CPU-only ONNX Runtime by default and uses geometric column clustering rather than a heavy neural table-transformer model, so deeply merged irregular tables and dense academic papers with nested LaTeX math still favor GPU VLM or TableFormer pipelines.)*
 
 See [BENCHMARKS.md](BENCHMARKS.md) for hardware specs, cold vs. warm timings, and reproduction commands.
 
@@ -145,6 +145,6 @@ To test against your own real PDFs, receipts, or scans without risking committin
 
 ## Help Us Test & License
 
-`squiz` is pre-1.0 (`v0.4.7`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
+`squiz` is pre-1.0 (`v0.4.8`). If you run into a PDF layout edge case, an OCR misread, or a platform quirk on your hardware, please open an issue with your OS/arch, `squiz --version`, and a non-sensitive sample file.
 
 For security reports, see [SECURITY.md](SECURITY.md). Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

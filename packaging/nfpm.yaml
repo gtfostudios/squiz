@@ -5,7 +5,7 @@ version: "${PKG_VERSION}"
 section: "text"
 priority: "optional"
 maintainer: "GTFO Studios <packages@gtfostudios.com>"
-description: "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5 + PDFium + Office/HTML)"
+description: "Standalone Rust local OCR and document-to-Markdown engine (ONNX PP-OCRv4/v5/v6 + PDFium + Office/HTML)"
 homepage: "https://github.com/gtfostudios/squiz"
 license: "MIT OR Apache-2.0"
 

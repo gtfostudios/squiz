@@ -1,6 +1,6 @@
 # Roadmap & TODO
 
-`squiz` is pre-1.0 (`v0.4.7+`). Core PDF (single/multi-column + table-first GFM recovery), rotated-quad image OCR (PP-OCRv4/v5 and unified 50-language PP-OCRv6), Office/ODF tables/Email/Archive, HTML, parallel batch CLI, SHA-256 pinned Linux and Windows `setup` downloads, optional CUDA/OpenVINO/XNNPACK/DirectML execution providers, loopback HTTP daemon, and confined async stdio MCP workflows are working and tested.
+`squiz` is pre-1.0 (`v0.4.8`). Core PDF (single/multi-column + table-first GFM recovery), rotated-quad image OCR (PP-OCRv4/v5 and unified 50-language PP-OCRv6), Office/ODF tables/Email/Archive, HTML, parallel batch CLI, SHA-256 pinned Linux and Windows `setup` downloads, optional CUDA/OpenVINO/XNNPACK/DirectML execution providers, loopback HTTP daemon, and confined async stdio MCP workflows are working and tested.
 
 ## Planned
 

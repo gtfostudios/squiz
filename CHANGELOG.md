@@ -4,7 +4,7 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.8] - 2026-12-30
 
 ### Added
 - **Table-first layout guard before XY-Cut (`src/layout.rs`):** Detects row-aligned wide-gutter PDF tables before splitting vertical whitespace gutters so 2- and 3+ column tables render as GFM automatically without needing `--single-column`, while preserving multi-column prose reading order.
