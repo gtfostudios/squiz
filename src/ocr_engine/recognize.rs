@@ -6,18 +6,21 @@ use ort::session::Session;
 use ort::value::TensorRef;
 
 use super::warp::resize_rgb_into;
-use super::{ScratchBuffers, CLS_IMG_H, CLS_IMG_W, CLS_THRESH, REC_IMG_H, REC_MAX_W};
+use super::{
+    ScratchBuffers, ORIENT_FLIP_CONFIDENCE, ORIENT_INPUT_HEIGHT, ORIENT_INPUT_WIDTH,
+    RECOGNIZE_MAX_WIDTH, RECOGNIZE_STRIP_HEIGHT,
+};
 use crate::types::SquizError;
 
-pub(crate) fn run_angle_cls(
+pub(crate) fn classify_orientation(
     cls: &mut Session,
     scratch: &mut ScratchBuffers,
     crops: &mut [(usize, RgbImage)],
 ) -> Result<(), SquizError> {
-    const CLS_BATCH: usize = 16;
-    let hw = (CLS_IMG_W as usize) * (CLS_IMG_H as usize);
+    const ORIENT_BATCH_SIZE: usize = 16;
+    let hw = (ORIENT_INPUT_WIDTH as usize) * (ORIENT_INPUT_HEIGHT as usize);
 
-    for chunk in crops.chunks_mut(CLS_BATCH) {
+    for chunk in crops.chunks_mut(ORIENT_BATCH_SIZE) {
         let bs = chunk.len();
         let tensor_len = bs * 3 * hw;
         if scratch.tensor_buf.len() < tensor_len {
@@ -28,13 +31,14 @@ pub(crate) fn run_angle_cls(
 
         for (b, (_, crop)) in chunk.iter().enumerate() {
             let ratio = crop.width() as f32 / crop.height().max(1) as f32;
-            let resized_w = ((CLS_IMG_H as f32 * ratio).ceil() as u32).clamp(1, CLS_IMG_W);
+            let resized_w =
+                ((ORIENT_INPUT_HEIGHT as f32 * ratio).ceil() as u32).clamp(1, ORIENT_INPUT_WIDTH);
             let raw = resize_rgb_into(
                 &mut scratch.resizer,
                 &mut scratch.resize_buf,
                 crop,
                 resized_w,
-                CLS_IMG_H,
+                ORIENT_INPUT_HEIGHT,
                 fr::FilterType::Bilinear,
             )?;
             let base = b * 3 * hw;
@@ -43,8 +47,8 @@ pub(crate) fn run_angle_cls(
             const NORM_SCALE: [f32; 3] = [2.0 / 255.0; 3];
             const NORM_BIAS: [f32; 3] = [-1.0; 3];
             let rw = resized_w as usize;
-            let cw = CLS_IMG_W as usize;
-            for y in 0..CLS_IMG_H as usize {
+            let cw = ORIENT_INPUT_WIDTH as usize;
+            for y in 0..ORIENT_INPUT_HEIGHT as usize {
                 let src_row = &raw[y * rw * 3..(y + 1) * rw * 3];
                 let dst_row = y * cw;
                 squiz_hw::rgb_u8_to_bgr_nchw_f32(
@@ -59,21 +63,21 @@ pub(crate) fn run_angle_cls(
         }
 
         let tensor = TensorRef::from_array_view((
-            [bs, 3, CLS_IMG_H as usize, CLS_IMG_W as usize],
+            [bs, 3, ORIENT_INPUT_HEIGHT as usize, ORIENT_INPUT_WIDTH as usize],
             &*data,
         ))
-        .map_err(|e| SquizError::internal(format!("Cls tensor error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("Orientation tensor error: {e}")))?;
         let outputs = cls
             .run(ort::inputs!["x" => tensor])
-            .map_err(|e| SquizError::internal(format!("Cls inference error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("Orientation inference error: {e}")))?;
         let (_, probs) = outputs[0]
             .try_extract_tensor::<f32>()
-            .map_err(|e| SquizError::internal(format!("Cls extract error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("Orientation extract error: {e}")))?;
 
         for (b, (_, crop)) in chunk.iter_mut().enumerate() {
             let p0 = probs.get(b * 2).copied().unwrap_or(1.0);
             let p180 = probs.get(b * 2 + 1).copied().unwrap_or(0.0);
-            if p180 > p0 && p180 >= CLS_THRESH {
+            if p180 > p0 && p180 >= ORIENT_FLIP_CONFIDENCE {
                 *crop = image::imageops::rotate180(crop);
             }
         }
@@ -94,7 +98,8 @@ pub(crate) fn run_recognition(
         .enumerate()
         .map(|(i, (_, crop))| {
             let ratio = crop.width() as f32 / crop.height().max(1) as f32;
-            let tw = ((REC_IMG_H as f32 * ratio).ceil() as u32).clamp(16, REC_MAX_W);
+            let tw = ((RECOGNIZE_STRIP_HEIGHT as f32 * ratio).ceil() as u32)
+                .clamp(16, RECOGNIZE_MAX_WIDTH);
             (i, tw)
         })
         .collect();
@@ -126,7 +131,7 @@ pub(crate) fn run_recognition(
         let bs = batch.len();
         let batch_max_w = batch.iter().map(|&(_, tw)| tw).max().unwrap_or(32).max(32);
         let pad_w = batch_max_w.div_ceil(4) * 4;
-        let hw = (pad_w as usize) * (REC_IMG_H as usize);
+        let hw = (pad_w as usize) * (RECOGNIZE_STRIP_HEIGHT as usize);
         let tensor_len = bs * 3 * hw;
         if scratch.tensor_buf.len() < tensor_len {
             scratch.tensor_buf.resize(tensor_len, 0.0);
@@ -141,7 +146,7 @@ pub(crate) fn run_recognition(
                 &mut scratch.resize_buf,
                 crop,
                 tw,
-                REC_IMG_H,
+                RECOGNIZE_STRIP_HEIGHT,
                 fr::FilterType::Bilinear,
             )?;
             let base = b * 3 * hw;
@@ -151,7 +156,7 @@ pub(crate) fn run_recognition(
             const NORM_BIAS: [f32; 3] = [-1.0; 3];
             let tw_u = tw as usize;
             let pw_u = pad_w as usize;
-            for y in 0..REC_IMG_H as usize {
+            for y in 0..RECOGNIZE_STRIP_HEIGHT as usize {
                 let src_row = &raw[y * tw_u * 3..(y + 1) * tw_u * 3];
                 let row_dst = y * pw_u;
                 squiz_hw::rgb_u8_to_bgr_nchw_f32(
@@ -166,7 +171,7 @@ pub(crate) fn run_recognition(
         }
 
         let tensor = TensorRef::from_array_view((
-            [bs, 3, REC_IMG_H as usize, pad_w as usize],
+            [bs, 3, RECOGNIZE_STRIP_HEIGHT as usize, pad_w as usize],
             &*data,
         ))
         .map_err(|e| SquizError::internal(format!("Rec tensor error: {e}")))?;

@@ -37,20 +37,20 @@ use crate::pages::{clean_markdown, round2, word_count};
 use crate::types::{DocumentOutput, OcrBoxOut, SquizError, PageResult};
 
 use self::detect::run_detection;
-use self::recognize::{run_angle_cls, run_recognition};
+use self::recognize::{classify_orientation, run_recognition};
 use self::warp::{decode_image_frames, extract_quad_crop_for_rec, resize_rgb};
 
 pub(crate) const MAX_IMAGE_SIDE: u32 = 3200;
-pub(crate) const DET_THRESH: f32 = 0.3;
-pub(crate) const DET_BOX_THRESH: f32 = 0.5;
-pub(crate) const DET_QUAD_EXPANSION: f32 = 1.6;
-pub(crate) const DET_MAX_CANDIDATES: usize = 1000;
-pub(crate) const REC_IMG_H: u32 = 48;
-pub(crate) const REC_MAX_W: u32 = 3200;
-pub(crate) const REC_MIN_SCORE: f32 = 0.5;
-pub(crate) const CLS_IMG_H: u32 = 48;
-pub(crate) const CLS_IMG_W: u32 = 192;
-pub(crate) const CLS_THRESH: f32 = 0.9;
+pub(crate) const DETECT_PIXEL_THRESH: f32 = 0.3;
+pub(crate) const DETECT_REGION_SCORE_MIN: f32 = 0.5;
+pub(crate) const DETECT_QUAD_EXPANSION: f32 = 1.6;
+pub(crate) const DETECT_MAX_REGIONS: usize = 1000;
+pub(crate) const RECOGNIZE_STRIP_HEIGHT: u32 = 48;
+pub(crate) const RECOGNIZE_MAX_WIDTH: u32 = 3200;
+pub(crate) const RECOGNIZE_MIN_CONFIDENCE: f32 = 0.5;
+pub(crate) const ORIENT_INPUT_HEIGHT: u32 = 48;
+pub(crate) const ORIENT_INPUT_WIDTH: u32 = 192;
+pub(crate) const ORIENT_FLIP_CONFIDENCE: f32 = 0.9;
 
 /// Preferred ONNX Runtime execution provider policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -349,17 +349,19 @@ impl SquizOcr {
             return Ok((String::new(), None, Vec::new()));
         }
 
-        // 4. Rectify each tilted quad via fused perspective warp -> REC_IMG_H (or fast axis-aligned crop)
+        // 4. Rectify each tilted quad via fused perspective warp -> RECOGNIZE_STRIP_HEIGHT
         let mut crops: Vec<(usize, RgbImage)> = Vec::with_capacity(quads.len());
         for (idx, q) in quads.iter().enumerate() {
-            if let Some(crop) = extract_quad_crop_for_rec(img, q, REC_IMG_H, REC_MAX_W) {
+            if let Some(crop) =
+                extract_quad_crop_for_rec(img, q, RECOGNIZE_STRIP_HEIGHT, RECOGNIZE_MAX_WIDTH)
+            {
                 crops.push((idx, crop));
             }
         }
 
         // 5. Optional 180-degree orientation classifier
         if let Some(cls_sess) = models.cls.as_mut() {
-            run_angle_cls(cls_sess, &mut models.scratch, &mut crops)?;
+            classify_orientation(cls_sess, &mut models.scratch, &mut crops)?;
         }
 
         // 6. Aspect-ratio-sorted mini-batch PP-OCRv5/v6 recognition
@@ -372,7 +374,7 @@ impl SquizOcr {
         let mut recognized = Vec::with_capacity(rec_results.len());
         let mut out_boxes = Vec::with_capacity(rec_results.len());
         for (orig_idx, text, conf) in rec_results {
-            if text.is_empty() || conf < REC_MIN_SCORE {
+            if text.is_empty() || conf < RECOGNIZE_MIN_CONFIDENCE {
                 continue;
             }
             let q = &quads[orig_idx];

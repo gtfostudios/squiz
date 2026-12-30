@@ -9,7 +9,10 @@ use super::geometry::{
     dist, expand_oriented_quad, fit_oriented_bounds, order_quad_points, OrientedQuad,
 };
 use super::warp::resize_rgb_into;
-use super::{ScratchBuffers, DET_BOX_THRESH, DET_MAX_CANDIDATES, DET_QUAD_EXPANSION, DET_THRESH};
+use super::{
+    ScratchBuffers, DETECT_MAX_REGIONS, DETECT_PIXEL_THRESH, DETECT_QUAD_EXPANSION,
+    DETECT_REGION_SCORE_MIN,
+};
 use crate::types::SquizError;
 
 pub(crate) fn run_detection(
@@ -97,13 +100,13 @@ fn extract_text_quads(
         return Vec::new();
     }
 
-    // 1. SIMD-threshold `prob > DET_THRESH` into a packed u64 bitmask (8x smaller than Vec<u8>)
+    // 1. SIMD-threshold `prob > DETECT_PIXEL_THRESH` into a packed u64 bitmask (8x smaller than Vec<u8>)
     let word_count = n.div_ceil(64);
     if scratch.mask_words.len() < word_count {
         scratch.mask_words.resize(word_count, 0);
     }
     let mask_words = &mut scratch.mask_words[..word_count];
-    squiz_hw::threshold_f32_gt_bitmask(&prob[..n], DET_THRESH, mask_words);
+    squiz_hw::threshold_f32_gt_bitmask(&prob[..n], DETECT_PIXEL_THRESH, mask_words);
 
     let queue = &mut scratch.queue;
     let boundary = &mut scratch.boundary;
@@ -163,7 +166,7 @@ fn extract_text_quads(
                     if (mask_words[nb >> 6] & bit_m) != 0 {
                         mask_words[nb >> 6] &= !bit_m;
                         queue.push((xu - 1, yu));
-                    } else if prob[nb] <= DET_THRESH {
+                    } else if prob[nb] <= DETECT_PIXEL_THRESH {
                         is_border = true;
                     }
                 }
@@ -173,7 +176,7 @@ fn extract_text_quads(
                     if (mask_words[nb >> 6] & bit_m) != 0 {
                         mask_words[nb >> 6] &= !bit_m;
                         queue.push((xu + 1, yu));
-                    } else if prob[nb] <= DET_THRESH {
+                    } else if prob[nb] <= DETECT_PIXEL_THRESH {
                         is_border = true;
                     }
                 }
@@ -183,7 +186,7 @@ fn extract_text_quads(
                     if (mask_words[nb >> 6] & bit_m) != 0 {
                         mask_words[nb >> 6] &= !bit_m;
                         queue.push((xu, yu - 1));
-                    } else if prob[nb] <= DET_THRESH {
+                    } else if prob[nb] <= DETECT_PIXEL_THRESH {
                         is_border = true;
                     }
                 }
@@ -193,7 +196,7 @@ fn extract_text_quads(
                     if (mask_words[nb >> 6] & bit_m) != 0 {
                         mask_words[nb >> 6] &= !bit_m;
                         queue.push((xu, yu + 1));
-                    } else if prob[nb] <= DET_THRESH {
+                    } else if prob[nb] <= DETECT_PIXEL_THRESH {
                         is_border = true;
                     }
                 }
@@ -211,12 +214,12 @@ fn extract_text_quads(
 
             // Component mean probability score (tighter than full AABB mean for tilted lines)
             let box_score = score_sum / queue.len() as f32;
-            if box_score < DET_BOX_THRESH {
+            if box_score < DETECT_REGION_SCORE_MIN {
                 continue;
             }
 
             let rect = fit_oriented_bounds(boundary);
-            let expanded = expand_oriented_quad(rect, DET_QUAD_EXPANSION);
+            let expanded = expand_oriented_quad(rect, DETECT_QUAD_EXPANSION);
             let ordered = order_quad_points(expanded);
 
             let mut pts = [(0.0f32, 0.0f32); 4];
@@ -244,7 +247,7 @@ fn extract_text_quads(
                     x2: qx2,
                     y2: qy2,
                 });
-                if quads.len() >= DET_MAX_CANDIDATES {
+                if quads.len() >= DETECT_MAX_REGIONS {
                     return quads;
                 }
             }

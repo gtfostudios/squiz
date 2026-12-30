@@ -4,6 +4,11 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Native `squiz` library API & internal OCR naming (`src/types.rs`, `src/ocr_engine/`):** Renamed the public `rlib` types to `squiz`-native identifiers (`SquizOcr`, `SquizOcrConfig`, `SquizError`, `DocumentOutput`) and renamed internal OCR geometry, detection, and orientation helpers and constants (`fit_oriented_bounds`, `expand_oriented_quad`, `extract_text_quads`, `classify_orientation`, `DETECT_*`, `RECOGNIZE_*`, `ORIENT_*`) to keep the codebase's naming self-contained while preserving CLI, config, MCP, and HTTP compatibility.
+
 ## [0.4.7] - 2026-12-29
 
 ### Added
