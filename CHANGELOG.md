@@ -4,6 +4,23 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-29
+
+### Added
+- **Runtime-dispatched SIMD vision kernels (`crates/squiz-hw`):** Added a quarantined workspace crate with `OnceLock<CpuCaps>` runtime ISA detection across AVX2+FMA, SSSE3, ARM64 NEON (`vld3q_u8`), and scalar fallback for RGB-to-BGR NCHW tensor packing, 64-pixel bitmask thresholding, and CTC greedy argmax, while enforcing `#![forbid(unsafe_code)]` on the main `squiz` crate.
+- **Workload-aware ONNX execution providers & INT8 policy (`src/ocr_engine/mod.rs`, `src/config.rs`):** Added `ocr.execution_provider` (`auto`, `cpu`, `cuda`, `xnnpack`, `openvino` with `--features gpu`), `ocr.quantized` (`off`, `on`, `auto` for AVX-VNNI/AVX-512), and live ISA plus active EP reporting in `/health`.
+- **Optional Linux kernel self-sandbox (`[security] sandbox`, `SQUIZ_SANDBOX`):** Added Landlock (up to ABI v7, including read-execute rules for lazy `dlopen` of `libonnxruntime.so` and `libpdfium.so`) plus W^X `seccomp-bpf` confinement for `squiz serve` and `squiz mcp`.
+- **TOML v1.1 & XDG config discovery (`src/config_paths.rs`, `src/config_audit.rs`):** Upgraded to `toml` 1.x (TOML v1.1), added `~/.config/squiz/config.toml` discovery, and added Levenshtein key-typo warnings on startup.
+
+### Changed
+- **Fused perspective warp & zero-copy ONNX / PDFium pipeline (`src/ocr_engine/warp.rs`, `src/ocr_engine/detect.rs`, `src/ocr_engine/recognize.rs`, `src/pdf.rs`):** Fused 4-point quad crop, height-48 resize, and vertical-strip rotation into a single Q16.16 fixed-point DDA pass; switched PDFium to direct BGR24 rasterization (zero-copy when stride matches `w * 3`); reused one persistent `Vec<f32>` tensor scratch buffer via `TensorRef::from_array_view`; and dropped the ONNX mutex before Markdown reconstruction. Cuts 5-page RGB scanned PDF latency on Raspberry Pi 5 nearly in half (`20.1 s` to `10.6 s`) and cuts warm daemon RSS from `99.7 MiB` to `80.2 MiB`.
+- **Capped default ONNX intra-op pool (`src/config.rs`):** Default `ocr.threads` now caps at `min(host CPUs, 8)` (overridable via `ocr.threads` / `SQUIZ_THREADS`), preventing intra-op thread-barrier regression on 16 to 32+ logical-core workstations (1.6x to 2.4x faster OCR on Intel Core i9-14900K, unchanged on 4 to 8 core hosts).
+- **Single-pass HTML DOM serialization (`src/html.rs`):** Replaced triple-pass HTML parsing and repeated string scans with a single `scraper` DOM walk plus UTF-8/UTF-16 BOM and Windows-1252 decoding.
+- **Hardware SHA-256 ASM, `fast_image_resize 6`, `sqwsh v0.9.5`, `gander-mime v0.5.3` (`Cargo.toml`, `src/cli/setup.rs`, `src/pages.rs`):** Enabled `sha2/asm`, replaced `flate2` with bomb-capped `sqwsh::http::HttpDecoder`, removed `mime_guess`, and added `[profile.release-dist]` (`lto = "fat"`, `panic = "abort"`, `strip = true`), shrinking the stripped `aarch64` binary from `11.8 MiB` to `10.8 MiB`.
+
+### Fixed
+- **Pinned `cls.onnx` SHA-256 digest (`src/cli/setup.rs`):** Updated the pinned SHA-256 hash for `SWHL/RapidOCR/PP-OCRv3/ch_ppocr_mobile_v2.0_cls_train.onnx` to match its HuggingFace LFS digest so fresh `squiz setup` installs verify cleanly.
+
 ## [0.4.6] - 2026-12-28
 
 ### Changed

@@ -1,10 +1,10 @@
 # squiz
 
-A standalone, privacy-first Rust OCR and document-to-Markdown engine. Point `squiz` at a PDF, scanned receipt, photo, Office document, e-book, or web page and get clean Markdown, a heading table of contents, plain text, and RAG chunks from a single 11.8 MiB binary.
+A standalone, privacy-first Rust OCR and document-to-Markdown engine. Point `squiz` at a PDF, scanned receipt, photo, Office document, e-book, or web page and get clean Markdown, a heading table of contents, plain text, and RAG chunks from a single 10.8 MiB binary.
 
 Named after the Australian slang *"have a squiz"* (take a close look).
 
-**Current status:** Pre-1.0 (`v0.4.6`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.4.7`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Commands & API](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -24,18 +24,19 @@ We built `squiz` around three practical goals:
 
 ## Measured Numbers
 
-Measured on a Raspberry Pi 5 (ARM Cortex-A76 `aarch64`, 4 cores, Linux 7.0) with `squiz v0.4.5` (`cargo build --release`, `lto = "fat"`).
+Measured on a Raspberry Pi 5 (ARM Cortex-A76 `aarch64`, 4 cores, Linux 7.0) and an Intel Core i9-14900K `x86_64` workstation with `squiz v0.4.7` (`cargo build --profile release-dist`, `lto = "fat"`, Landlock ABI v7 + W^X seccomp active).
 
-| Metric | `MarkItDown 0.1.10` / Python OCR Sidecar | `squiz v0.4.5` (Rust) | Result |
+| Metric | `MarkItDown 0.1.10` / Python OCR Sidecar | `squiz v0.4.7` (Raspberry Pi 5) | `squiz v0.4.7` (`x86_64` AVX-VNNI) |
 | :--- | :--- | :--- | :--- |
-| Idle daemon RAM (`VmRSS`) | 400 to 900 MiB (typical OCR sidecar) | **10.2 MiB** (3 threads) | 39x to 88x lower idle RAM |
-| Warm OCR RAM (`VmRSS` / peak `VmHWM`) | 600 to 1,200+ MiB (typical OCR sidecar) | **99.7 MiB / 127.5 MiB** (8 threads) | Shared ORT thread pool, auto-unloads when idle |
-| Installed binary size | 600+ MiB virtualenv | **11.8 MiB** (+ ~46 MiB libs/models) | Single stripped ELF binary |
-| Clean & 6-deg tilted PNG OCR | ~700 to 1,200 ms | **424 ms warm** / **1.000 Token-F1** | Pure-Rust 4-point rotated crop (zero OpenCV) |
-| 5-page RGB scanned PDF (`--mode ocr`, cold) | ~20 to 45 s | **20.1 s** (0.9524 Token-F1, 274.9 MiB) | Pipelined PDFium + ONNX inference |
-| Digital PDF (cold CLI, 5-run median) | 765 to 820 ms / 103 MiB | **10.3 to 10.5 ms / 11.3 MiB** | 73x to 78x faster, 9.1x less RAM |
-| DOCX / PPTX / EPUB / EML / CSV / HTML (cold CLI) | 764 to 1,456 ms / 103 MiB | **4.2 to 4.9 ms / 6.1 to 6.8 MiB** | 170x to 297x faster, 15x to 17x less RAM |
-| 30-file mixed batch (`-j 4` cold / cached) | ~25 s cold CLI | **9.3 ms cold / 6.4 ms cached** | Parallel worker pool + SHA-256 skip cache |
+| Idle daemon RAM (`VmRSS`) | 400 to 900 MiB (typical OCR sidecar) | **10.6 MiB** (3 threads) | **7.9 MiB** (3 threads) |
+| Warm OCR RAM (`VmRSS` / `VmHWM`) | 600 to 1,200+ MiB (typical OCR sidecar) | **80.2 MiB / 122.4 MiB** (8 threads) | **109.9 MiB / 129.5 MiB** (12 threads) |
+| Installed binary size | 600+ MiB virtualenv | **10.8 MiB** (`aarch64` stripped) | **12.9 MiB** (`x86_64` stripped) |
+| Clean & 6-deg tilted PNG OCR | ~700 to 1,200 ms | **521 ms warm** / **1.000 Token-F1** | **54.7 ms warm** / **1.000 Token-F1** |
+| Full-page A4 scan (warm, 240 words) | ~12 to 25 s | **10.3 s** (98.74% conf) | **572 ms** (98.74% conf) |
+| 5-page RGB scanned PDF (`--mode ocr`) | ~20 to 45 s | **10.6 s** (0.9524 F1, 260.6 MiB) | **899 ms** (0.9524 F1, 287.8 MiB) |
+| Digital PDF (cold CLI, 5-run median) | 765 to 820 ms / 103 MiB | **20.2 to 21.9 ms / 11.2 MiB** | **3.5 to 4.0 ms / 10.2 MiB** |
+| DOCX / PPTX / EPUB / EML / CSV / HTML | 764 to 1,456 ms / 103 MiB | **4.2 to 6.0 ms / 5.9 to 6.8 MiB** | **1.4 to 1.5 ms / 6.7 to 7.7 MiB** |
+| 30-file mixed batch (`-j 4` cold / cached) | ~25 s cold CLI | **8.7 ms cold / 6.1 ms cached** | **2.9 ms cold / 1.9 ms cached** |
 
 *(One honest trade-off: `squiz` runs CPU-only ONNX Runtime by default and uses geometric column clustering rather than a heavy neural table-transformer model. Wide-gutter native PDF tables can be split by multi-column XY-Cut unless you pass `--single-column`, and dense academic papers with nested LaTeX math still favor GPU VLM or TableFormer pipelines.)*
 
