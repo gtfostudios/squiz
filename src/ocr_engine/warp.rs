@@ -7,9 +7,9 @@ use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, RgbImage};
 
 use super::geometry::{dist, OrientedQuad};
-use crate::types::OcrError;
+use crate::types::SquizError;
 
-pub(crate) fn decode_image_frames(raw: &[u8], ext: &str) -> Result<Vec<RgbImage>, OcrError> {
+pub(crate) fn decode_image_frames(raw: &[u8], ext: &str) -> Result<Vec<RgbImage>, SquizError> {
     if ext == ".gif" {
         if let Ok(dec) = GifDecoder::new(Cursor::new(raw)) {
             let mut frames = Vec::new();
@@ -25,15 +25,15 @@ pub(crate) fn decode_image_frames(raw: &[u8], ext: &str) -> Result<Vec<RgbImage>
     // Apply EXIF orientation before converting to RGB8
     let reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
-        .map_err(|e| OcrError::bad_request(format!("Invalid image stream: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Invalid image stream: {e}")))?;
     let mut decoder = reader
         .into_decoder()
-        .map_err(|e| OcrError::bad_request(format!("Failed decoding image: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Failed decoding image: {e}")))?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut dyn_img = DynamicImage::from_decoder(decoder)
-        .map_err(|e| OcrError::bad_request(format!("Failed reading image pixels: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Failed reading image pixels: {e}")))?;
     dyn_img.apply_orientation(orientation);
     Ok(vec![dyn_img.into_rgb8()])
 }
@@ -43,24 +43,24 @@ pub(crate) fn resize_rgb(
     dst_w: u32,
     dst_h: u32,
     filter: fr::FilterType,
-) -> Result<RgbImage, OcrError> {
+) -> Result<RgbImage, SquizError> {
     if src.width() == dst_w && src.height() == dst_h {
         return Ok(src.clone());
     }
     let src_view =
         fr::images::ImageRef::new(src.width(), src.height(), src.as_raw(), fr::PixelType::U8x3)
-            .map_err(|e| OcrError::internal(format!("fast_image_resize src error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("fast_image_resize src error: {e}")))?;
     let mut dst_buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
     let mut dst_view =
         fr::images::Image::from_slice_u8(dst_w, dst_h, &mut dst_buf, fr::PixelType::U8x3)
-            .map_err(|e| OcrError::internal(format!("fast_image_resize dst error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("fast_image_resize dst error: {e}")))?;
     let mut resizer = fr::Resizer::new();
     let options = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(filter));
     resizer
         .resize(&src_view, &mut dst_view, Some(&options))
-        .map_err(|e| OcrError::internal(format!("fast_image_resize failed: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("fast_image_resize failed: {e}")))?;
     RgbImage::from_raw(dst_w, dst_h, dst_buf)
-        .ok_or_else(|| OcrError::internal("Failed constructing resized RGB image"))
+        .ok_or_else(|| SquizError::internal("Failed constructing resized RGB image"))
 }
 
 /// Resize an RGB image directly into a reusable scratch buffer using a persistent `fr::Resizer`.
@@ -71,21 +71,21 @@ pub(crate) fn resize_rgb_into<'a>(
     dst_w: u32,
     dst_h: u32,
     filter: fr::FilterType,
-) -> Result<&'a [u8], OcrError> {
+) -> Result<&'a [u8], SquizError> {
     if src.width() == dst_w && src.height() == dst_h {
         return Ok(src.as_raw().as_slice());
     }
     let src_view =
         fr::images::ImageRef::new(src.width(), src.height(), src.as_raw(), fr::PixelType::U8x3)
-            .map_err(|e| OcrError::internal(format!("fast_image_resize src error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("fast_image_resize src error: {e}")))?;
     let needed = (dst_w as usize) * (dst_h as usize) * 3;
     buf.resize(needed, 0);
     let mut dst_view = fr::images::Image::from_slice_u8(dst_w, dst_h, buf, fr::PixelType::U8x3)
-        .map_err(|e| OcrError::internal(format!("fast_image_resize dst error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("fast_image_resize dst error: {e}")))?;
     let options = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(filter));
     resizer
         .resize(&src_view, &mut dst_view, Some(&options))
-        .map_err(|e| OcrError::internal(format!("fast_image_resize failed: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("fast_image_resize failed: {e}")))?;
     Ok(buf.as_slice())
 }
 

@@ -1,6 +1,6 @@
 //! PDF-to-Markdown and scanned-PDF rasterization via dynamically loaded `libpdfium.so` (`pdfium-render`).
 //! Owns a dedicated single-thread PDFium actor (zero `unsafe Send`) for thread-safe native text layout
-//! reconstruction (multi-column XY-Cut + GFM table recovery) and pipelined RGB rasterization into `OcrEngine`.
+//! reconstruction (multi-column XY-Cut + GFM table recovery) and pipelined RGB rasterization into `SquizOcr`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -14,9 +14,9 @@ use crate::layout::{
     join_paragraph_lines, segment_reading_order, split_line_into_cells,
     strip_running_headers_footers, try_render_aligned_table, LayoutBox, LineCell,
 };
-use crate::ocr_engine::OcrEngine;
+use crate::ocr_engine::SquizOcr;
 use crate::pages::{clean_markdown, parse_page_selection, round2, word_count};
-use crate::types::{ConversionResult, ConvertMode, OcrBoxOut, OcrError, PageResult};
+use crate::types::{DocumentOutput, ConvertMode, OcrBoxOut, SquizError, PageResult};
 
 struct PdfRequest {
     raw: Vec<u8>,
@@ -24,14 +24,14 @@ struct PdfRequest {
     page_spec: Option<String>,
     single_column: bool,
     include_boxes: bool,
-    reply: mpsc::Sender<Result<ConversionResult, OcrError>>,
+    reply: mpsc::Sender<Result<DocumentOutput, SquizError>>,
 }
 
 pub struct PdfEngine {
     lib_dir: PathBuf,
     max_pdf_pages: usize,
     ocr_dpi: u16,
-    ocr_engine: Arc<OcrEngine>,
+    ocr_engine: Arc<SquizOcr>,
     tx: OnceLock<Result<mpsc::Sender<PdfRequest>, String>>,
 }
 
@@ -42,7 +42,7 @@ impl PdfEngine {
         lib_dir: PathBuf,
         max_pdf_pages: usize,
         ocr_dpi: u16,
-        ocr_engine: Arc<OcrEngine>,
+        ocr_engine: Arc<SquizOcr>,
     ) -> Self {
         Self {
             lib_dir,
@@ -53,7 +53,7 @@ impl PdfEngine {
         }
     }
 
-    fn sender(&self) -> Result<&mpsc::Sender<PdfRequest>, OcrError> {
+    fn sender(&self) -> Result<&mpsc::Sender<PdfRequest>, SquizError> {
         let res = self.tx.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<PdfRequest>();
             let lib_dir = self.lib_dir.clone();
@@ -86,7 +86,7 @@ impl PdfEngine {
                                 req.include_boxes,
                                 &ocr_engine,
                             ),
-                            None => Err(OcrError::internal("PDFium failed to initialize")),
+                            None => Err(SquizError::internal("PDFium failed to initialize")),
                         };
                         let _ = req.reply.send(res);
                     }
@@ -94,7 +94,7 @@ impl PdfEngine {
                 .map_err(|e| format!("failed spawning pdfium worker thread: {e}"))?;
             Ok(tx)
         });
-        res.as_ref().map_err(|e| OcrError::internal(e.clone()))
+        res.as_ref().map_err(|e| SquizError::internal(e.clone()))
     }
 
     pub fn convert_pdf_bytes(
@@ -104,7 +104,7 @@ impl PdfEngine {
         page_spec: Option<String>,
         single_column: bool,
         include_boxes: bool,
-    ) -> Result<ConversionResult, OcrError> {
+    ) -> Result<DocumentOutput, SquizError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.sender()?
             .send(PdfRequest {
@@ -115,18 +115,18 @@ impl PdfEngine {
                 include_boxes,
                 reply: reply_tx,
             })
-            .map_err(|_| OcrError::internal("PDFium worker thread stopped"))?;
+            .map_err(|_| SquizError::internal("PDFium worker thread stopped"))?;
         reply_rx
             .recv()
-            .map_err(|_| OcrError::internal("PDFium worker dropped reply"))?
+            .map_err(|_| SquizError::internal("PDFium worker dropped reply"))?
     }
 }
 
-fn load_pdfium(lib_dir: &PathBuf) -> Result<Pdfium, OcrError> {
+fn load_pdfium(lib_dir: &PathBuf) -> Result<Pdfium, SquizError> {
     let bindings = Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(lib_dir))
         .or_else(|_| Pdfium::bind_to_system_library())
         .map_err(|e| {
-            OcrError::internal(format!(
+            SquizError::internal(format!(
                 "Failed loading libpdfium.so from {}: {e}",
                 lib_dir.display()
             ))
@@ -144,12 +144,12 @@ fn process_pdf(
     ocr_dpi: u16,
     single_column: bool,
     include_boxes: bool,
-    ocr_engine: &OcrEngine,
-) -> Result<ConversionResult, OcrError> {
+    ocr_engine: &SquizOcr,
+) -> Result<DocumentOutput, SquizError> {
     // 1. Load PDF from memory slice
     let doc = pdfium
         .load_pdf_from_byte_slice(raw, None)
-        .map_err(|e| OcrError::bad_request(format!("Failed parsing PDF: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Failed parsing PDF: {e}")))?;
 
     let total_pages = doc.pages().len() as usize;
     let selected = parse_page_selection(page_spec, total_pages, max_pdf_pages);
@@ -166,7 +166,7 @@ fn process_pdf(
 
     for (slot_idx, &idx) in selected.iter().enumerate() {
         let page = doc.pages().get(idx as u16).map_err(|e| {
-            OcrError::internal(format!("Failed accessing PDF page {}: {e}", idx + 1))
+            SquizError::internal(format!("Failed accessing PDF page {}: {e}", idx + 1))
         })?;
 
         let native_text = page
@@ -208,9 +208,9 @@ fn process_pdf(
     if ocr_jobs.len() >= 2 {
         used_methods.insert("ocr_pdf");
         let job_count = ocr_jobs.len();
-        let ocr_results = thread::scope(|scope| -> Result<Vec<(usize, PageResult)>, OcrError> {
+        let ocr_results = thread::scope(|scope| -> Result<Vec<(usize, PageResult)>, SquizError> {
             let (tx, rx) = mpsc::sync_channel::<(usize, usize, RgbImage)>(2);
-            let consumer = scope.spawn(move || -> Result<Vec<(usize, PageResult)>, OcrError> {
+            let consumer = scope.spawn(move || -> Result<Vec<(usize, PageResult)>, SquizError> {
                 let mut done = Vec::with_capacity(job_count);
                 while let Ok((slot_idx, page_idx, rgb)) = rx.recv() {
                     let (md, conf, boxes) = ocr_engine.ocr_rgb_image(&rgb, single_column)?;
@@ -233,12 +233,12 @@ fn process_pdf(
                 Ok(done)
             });
 
-            let mut raster_err: Option<OcrError> = None;
+            let mut raster_err: Option<SquizError> = None;
             for &(slot_idx, page_idx) in &ocr_jobs {
                 let page = match doc.pages().get(page_idx as u16) {
                     Ok(p) => p,
                     Err(e) => {
-                        raster_err = Some(OcrError::internal(format!(
+                        raster_err = Some(SquizError::internal(format!(
                             "Failed accessing PDF page {}: {e}",
                             page_idx + 1
                         )));
@@ -261,7 +261,7 @@ fn process_pdf(
 
             let consumer_res = consumer
                 .join()
-                .map_err(|_| OcrError::internal("PDF OCR pipeline worker panicked"))??;
+                .map_err(|_| SquizError::internal("PDF OCR pipeline worker panicked"))??;
             if let Some(err) = raster_err {
                 return Err(err);
             }
@@ -277,7 +277,7 @@ fn process_pdf(
     } else if let Some(&(slot_idx, page_idx)) = ocr_jobs.first() {
         used_methods.insert("ocr_pdf");
         let page = doc.pages().get(page_idx as u16).map_err(|e| {
-            OcrError::internal(format!("Failed accessing PDF page {}: {e}", page_idx + 1))
+            SquizError::internal(format!("Failed accessing PDF page {}: {e}", page_idx + 1))
         })?;
         let rgb = rasterize_page(&page, ocr_dpi)?;
         let (md, conf, boxes): (String, Option<f64>, Vec<OcrBoxOut>) =
@@ -344,7 +344,7 @@ fn process_pdf(
         ))
     };
 
-    Ok(ConversionResult {
+    Ok(DocumentOutput {
         markdown: full_md,
         processed_pages: pages_out.len(),
         pages: pages_out,
@@ -374,7 +374,7 @@ fn page_has_large_image(page: &PdfPage<'_>) -> bool {
     false
 }
 
-fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, OcrError> {
+fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, SquizError> {
     let scale = dpi as f32 / 72.0;
     let target_w = ((page.width().value * scale).round() as i32).clamp(64, 3200);
     let target_h = ((page.height().value * scale).round() as i32).clamp(64, 3200);
@@ -391,11 +391,11 @@ fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, OcrError> {
 
     let bitmap = page
         .render_with_config(&render_cfg)
-        .map_err(|e| OcrError::internal(format!("PDFium rasterize error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("PDFium rasterize error: {e}")))?;
     let w = bitmap.width() as u32;
     let h = bitmap.height() as u32;
     if w == 0 || h == 0 {
-        return Err(OcrError::internal("PDFium returned empty bitmap"));
+        return Err(SquizError::internal("PDFium returned empty bitmap"));
     }
 
     let raw = bitmap.as_raw_bytes();
@@ -404,7 +404,7 @@ fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, OcrError> {
     if stride == row_bytes && raw.len() == row_bytes * (h as usize) {
         // Zero-copy fast path when PDFium's 4-byte aligned stride matches width * 3
         RgbImage::from_raw(w, h, raw)
-            .ok_or_else(|| OcrError::internal("Failed constructing zero-copy RGB bitmap"))
+            .ok_or_else(|| SquizError::internal("Failed constructing zero-copy RGB bitmap"))
     } else if stride >= row_bytes && raw.len() >= stride * (h as usize) {
         // Strip 1..=3 alignment pad bytes per row in a single tight pass
         let mut packed = Vec::with_capacity(row_bytes * (h as usize));
@@ -413,7 +413,7 @@ fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, OcrError> {
             packed.extend_from_slice(&raw[start..start + row_bytes]);
         }
         RgbImage::from_raw(w, h, packed)
-            .ok_or_else(|| OcrError::internal("Failed constructing packed RGB bitmap"))
+            .ok_or_else(|| SquizError::internal("Failed constructing packed RGB bitmap"))
     } else {
         // Safe fallback if a PDFium build ignores BGR format
         Ok(bitmap.as_image().into_rgb8())

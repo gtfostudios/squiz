@@ -12,7 +12,7 @@ use reqwest::redirect::Policy;
 use reqwest::Client;
 use url::Url;
 
-use crate::types::OcrError;
+use crate::types::SquizError;
 
 /// DNS resolver wrapper that rejects private, loopback, link-local, multicast, and reserved IPs
 /// at connect time so DNS rebinding between pre-check and connect is impossible.
@@ -65,7 +65,7 @@ impl Resolve for SafePublicDnsResolver {
     }
 }
 
-pub fn build_safe_http_client() -> Result<Client, OcrError> {
+pub fn build_safe_http_client() -> Result<Client, SquizError> {
     Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(20))
@@ -73,14 +73,14 @@ pub fn build_safe_http_client() -> Result<Client, OcrError> {
         .dns_resolver(Arc::new(SafePublicDnsResolver))
         .user_agent("squiz/0.2")
         .build()
-        .map_err(|e| OcrError::internal(format!("Failed building HTTP client: {e}")))
+        .map_err(|e| SquizError::internal(format!("Failed building HTTP client: {e}")))
 }
 
 pub async fn fetch_public_url(
     client: &Client,
     raw_url: &str,
     max_file_bytes: usize,
-) -> Result<(String, String, String, Vec<u8>), OcrError> {
+) -> Result<(String, String, String, Vec<u8>), SquizError> {
     let mut current = validate_url_syntax(raw_url)?;
 
     for _ in 0..5 {
@@ -100,14 +100,14 @@ pub async fn fetch_public_url(
                 if let Ok(loc_str) = loc.to_str() {
                     current = current
                         .join(loc_str)
-                        .map_err(|_| OcrError::bad_gateway("Invalid redirect Location URL."))?;
+                        .map_err(|_| SquizError::bad_gateway("Invalid redirect Location URL."))?;
                     continue;
                 }
             }
         }
 
         if status.as_u16() >= 400 {
-            return Err(OcrError::bad_gateway(format!(
+            return Err(SquizError::bad_gateway(format!(
                 "Remote URL returned HTTP {}.",
                 status.as_u16()
             )));
@@ -122,7 +122,7 @@ pub async fn fetch_public_url(
 
         if let Some(cl) = resp.content_length() {
             if cl as usize > max_file_bytes {
-                return Err(OcrError::payload_too_large(format!(
+                return Err(SquizError::payload_too_large(format!(
                     "Remote file exceeds {} bytes limit.",
                     max_file_bytes
                 )));
@@ -133,9 +133,9 @@ pub async fn fetch_public_url(
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res
-                .map_err(|e| OcrError::bad_gateway(format!("Error reading remote URL: {e}")))?;
+                .map_err(|e| SquizError::bad_gateway(format!("Error reading remote URL: {e}")))?;
             if bytes.len() + chunk.len() > max_file_bytes {
-                return Err(OcrError::payload_too_large(format!(
+                return Err(SquizError::payload_too_large(format!(
                     "Remote file exceeds {} bytes limit.",
                     max_file_bytes
                 )));
@@ -153,16 +153,16 @@ pub async fn fetch_public_url(
         return Ok((current.to_string(), filename, content_type, bytes));
     }
 
-    Err(OcrError::bad_gateway(
+    Err(SquizError::bad_gateway(
         "Too many redirects while fetching URL.",
     ))
 }
 
-fn validate_url_syntax(raw_url: &str) -> Result<Url, OcrError> {
+fn validate_url_syntax(raw_url: &str) -> Result<Url, SquizError> {
     let parsed =
-        Url::parse(raw_url.trim()).map_err(|_| OcrError::bad_request("Invalid URL syntax."))?;
+        Url::parse(raw_url.trim()).map_err(|_| SquizError::bad_request("Invalid URL syntax."))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(OcrError::bad_request(
+        return Err(SquizError::bad_request(
             "Only http:// and https:// URLs are supported.",
         ));
     }
@@ -170,24 +170,24 @@ fn validate_url_syntax(raw_url: &str) -> Result<Url, OcrError> {
     Ok(parsed)
 }
 
-fn check_host_syntax(parsed: &Url) -> Result<(), OcrError> {
+fn check_host_syntax(parsed: &Url) -> Result<(), SquizError> {
     let host = parsed
         .host_str()
-        .ok_or_else(|| OcrError::bad_request("Invalid URL hostname."))?;
+        .ok_or_else(|| SquizError::bad_request("Invalid URL hostname."))?;
     let lower = host.to_ascii_lowercase();
     if lower == "localhost"
         || lower == "localhost.localdomain"
         || lower.ends_with(".local")
         || lower.ends_with(".lan")
     {
-        return Err(OcrError::forbidden("Blocked private or local hostname."));
+        return Err(SquizError::forbidden("Blocked private or local hostname."));
     }
     if let Ok(ip) = host
         .trim_matches(|c| c == '[' || c == ']')
         .parse::<IpAddr>()
     {
         if !is_public_ip(ip) {
-            return Err(OcrError::forbidden(
+            return Err(SquizError::forbidden(
                 "Blocked private, loopback, or reserved network address.",
             ));
         }
@@ -195,12 +195,12 @@ fn check_host_syntax(parsed: &Url) -> Result<(), OcrError> {
     Ok(())
 }
 
-fn classify_reqwest_error(err: reqwest::Error) -> OcrError {
+fn classify_reqwest_error(err: reqwest::Error) -> SquizError {
     let msg = format!("{err:?}");
     if msg.contains("Blocked private") {
-        return OcrError::forbidden("Blocked private, loopback, or reserved network address.");
+        return SquizError::forbidden("Blocked private, loopback, or reserved network address.");
     }
-    OcrError::bad_gateway(format!("Failed to fetch remote URL: {err}"))
+    SquizError::bad_gateway(format!("Failed to fetch remote URL: {err}"))
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::config::AppConfig;
-use crate::ocr_engine::OcrEngine;
+use crate::ocr_engine::SquizOcr;
 use crate::pages::word_count;
 use crate::pdf::PdfEngine;
 use crate::types::ConvertMode;
@@ -50,7 +50,7 @@ pub fn run_convert_cli(
         .to_string();
     let mode = ConvertMode::parse(&opts.mode_raw);
 
-    let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
+    let ocr = Arc::new(SquizOcr::new(cfg.ocr_cfg.clone()));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
@@ -97,7 +97,7 @@ fn render_output_payload(
     filename: &str,
     input_len: usize,
     sha: &str,
-    res: crate::types::ConversionResult,
+    res: crate::types::DocumentOutput,
     latency_ms: u64,
     opts: &ConvertCliOpts,
 ) -> Result<String, String> {
@@ -164,7 +164,7 @@ fn run_batch_convert_dir(
     let mut batch_ocr_cfg = cfg.ocr_cfg.clone();
     batch_ocr_cfg.lifecycle = squiz_hw::LifecycleMode::OneShotCli;
     batch_ocr_cfg.expected_frames = files.len().min(u32::MAX as usize) as u32;
-    let ocr = Arc::new(OcrEngine::new(batch_ocr_cfg));
+    let ocr = Arc::new(SquizOcr::new(batch_ocr_cfg));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
@@ -180,7 +180,7 @@ fn run_batch_convert_dir(
     let failed = AtomicUsize::new(0);
 
     let batch_start = Instant::now();
-    // Office/HTML/EML/ZIP jobs run across `jobs` threads in parallel while OcrEngine's mutex bounds ONNX RAM.
+    // Office/HTML/EML/ZIP jobs run across `jobs` threads in parallel while SquizOcr's mutex bounds ONNX RAM.
     thread::scope(|scope| {
         for _ in 0..jobs {
             let queue = &queue;

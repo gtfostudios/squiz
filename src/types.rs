@@ -46,7 +46,7 @@ pub struct PageResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct ConversionResult {
+pub struct DocumentOutput {
     pub markdown: String,
     pub pages: Vec<PageResult>,
     pub total_pages: usize,
@@ -118,12 +118,12 @@ pub struct ConvertResponse {
 }
 
 #[derive(Debug)]
-pub struct OcrError {
+pub struct SquizError {
     pub status: StatusCode,
     pub detail: String,
 }
 
-impl OcrError {
+impl SquizError {
     pub fn bad_request(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -167,7 +167,7 @@ impl OcrError {
     }
 }
 
-impl IntoResponse for OcrError {
+impl IntoResponse for SquizError {
     fn into_response(self) -> Response {
         let body = serde_json::json!({ "detail": self.detail });
         (self.status, Json(body)).into_response()

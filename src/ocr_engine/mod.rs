@@ -1,8 +1,8 @@
 //! Local PP-OCRv4/v5/v6 ONNX inference engine with pure-Rust rotated-box perspective warping.
 //!
 //! Uses `ort` (`load-dynamic`) with `chunks_exact(3)` autovectorizable RGB->NCHW tensor prep,
-//! SIMD resizing (`fast_image_resize`), rotating-calipers `minAreaRect` + 4-point bilinear
-//! warp for tilted/skewed scans (zero OpenCV), aspect-ratio-sorted batch recognition,
+//! SIMD resizing (`fast_image_resize`), pure-Rust oriented bounding-box fitting and 4-point
+//! bilinear warp for tilted/skewed scans, aspect-ratio-sorted batch recognition,
 //! whitespace-gutter reading-order reconstruction, and automatic idle session unloading.
 
 mod detect;
@@ -34,7 +34,7 @@ use squiz_hw::{
 
 use crate::layout::{join_paragraph_lines, segment_reading_order, LayoutBox};
 use crate::pages::{clean_markdown, round2, word_count};
-use crate::types::{ConversionResult, OcrBoxOut, OcrError, PageResult};
+use crate::types::{DocumentOutput, OcrBoxOut, SquizError, PageResult};
 
 use self::detect::run_detection;
 use self::recognize::{run_angle_cls, run_recognition};
@@ -43,7 +43,7 @@ use self::warp::{decode_image_frames, extract_quad_crop_for_rec, resize_rgb};
 pub(crate) const MAX_IMAGE_SIDE: u32 = 3200;
 pub(crate) const DET_THRESH: f32 = 0.3;
 pub(crate) const DET_BOX_THRESH: f32 = 0.5;
-pub(crate) const DET_UNCLIP_RATIO: f32 = 1.6;
+pub(crate) const DET_QUAD_EXPANSION: f32 = 1.6;
 pub(crate) const DET_MAX_CANDIDATES: usize = 1000;
 pub(crate) const REC_IMG_H: u32 = 48;
 pub(crate) const REC_MAX_W: u32 = 3200;
@@ -129,7 +129,7 @@ impl QuantizedPolicy {
 }
 
 #[derive(Debug, Clone)]
-pub struct OcrEngineConfig {
+pub struct SquizOcrConfig {
     pub lib_dir: PathBuf,
     pub models_dir: PathBuf,
     pub threads: usize,
@@ -173,8 +173,8 @@ struct LoadedModels {
     scratch: ScratchBuffers,
 }
 
-pub struct OcrEngine {
-    cfg: OcrEngineConfig,
+pub struct SquizOcr {
+    cfg: SquizOcrConfig,
     models: Mutex<Option<LoadedModels>>,
     loaded_flag: AtomicBool,
     last_used_epoch: AtomicU64,
@@ -195,8 +195,8 @@ struct RecognizedBox {
 
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
-impl OcrEngine {
-    pub fn new(cfg: OcrEngineConfig) -> Self {
+impl SquizOcr {
+    pub fn new(cfg: SquizOcrConfig) -> Self {
         let initial_ep = preview_ep_label(&cfg);
         Self {
             cfg,
@@ -250,7 +250,7 @@ impl OcrEngine {
         ext: &str,
         single_column: bool,
         include_boxes: bool,
-    ) -> Result<ConversionResult, OcrError> {
+    ) -> Result<DocumentOutput, SquizError> {
         let frames = decode_image_frames(raw, ext)?;
         let total_frames = frames.len().max(1);
         let max_frames = frames.len().min(30);
@@ -293,7 +293,7 @@ impl OcrEngine {
             Some(round2(confs.iter().sum::<f64>() / confs.len() as f64))
         };
 
-        Ok(ConversionResult {
+        Ok(DocumentOutput {
             markdown: full_md,
             processed_pages: pages_out.len(),
             pages: pages_out,
@@ -310,7 +310,7 @@ impl OcrEngine {
         &self,
         input_rgb: &RgbImage,
         single_column: bool,
-    ) -> Result<(String, Option<f64>, Vec<OcrBoxOut>), OcrError> {
+    ) -> Result<(String, Option<f64>, Vec<OcrBoxOut>), SquizError> {
         // 1. Guard oversized images against RAM spikes using SIMD-accelerated Lanczos3 resize
         let owned_scaled;
         let img = if input_rgb.width().max(input_rgb.height()) > MAX_IMAGE_SIDE {
@@ -328,14 +328,14 @@ impl OcrEngine {
         let mut guard = self
             .models
             .lock()
-            .map_err(|_| OcrError::internal("OCR engine lock poisoned"))?;
+            .map_err(|_| SquizError::internal("OCR engine lock poisoned"))?;
         if guard.is_none() {
             *guard = Some(self.load_models()?);
             self.loaded_flag.store(true, Ordering::Relaxed);
         }
         let models = guard
             .as_mut()
-            .ok_or_else(|| OcrError::internal("OCR models unavailable"))?;
+            .ok_or_else(|| SquizError::internal("OCR models unavailable"))?;
 
         // 3. Detect oriented 4-point text regions with PP-OCRv4 DBNet
         let quads = run_detection(
@@ -405,7 +405,7 @@ impl OcrEngine {
         Ok((md, avg_conf, out_boxes))
     }
 
-    fn load_models(&self) -> Result<LoadedModels, OcrError> {
+    fn load_models(&self) -> Result<LoadedModels, SquizError> {
         let lib_path = resolve_ort_lib(&self.cfg.lib_dir)?;
         let threads = self.cfg.threads;
         let env_res = ORT_ENV.get_or_init(|| {
@@ -430,7 +430,7 @@ impl OcrEngine {
         });
         let env = match env_res {
             Ok(e) => e,
-            Err(msg) => return Err(OcrError::internal(msg.clone())),
+            Err(msg) => return Err(SquizError::internal(msg.clone())),
         };
 
         let use_int8 = self.cfg.prefer_quantized || self.cfg.quantized_policy.should_use_int8();
@@ -453,17 +453,17 @@ impl OcrEngine {
         // Load dictionary from dict.txt, or fall back to ONNX embedded `character` metadata (PP-OCRv5/v6)
         let dict_raw = if dict_path.exists() {
             std::fs::read_to_string(&dict_path).map_err(|e| {
-                OcrError::internal(format!("Failed reading {}: {e}", dict_path.display()))
+                SquizError::internal(format!("Failed reading {}: {e}", dict_path.display()))
             })?
         } else if let Ok(meta) = rec.metadata() {
             meta.custom("character").ok_or_else(|| {
-                OcrError::internal(format!(
+                SquizError::internal(format!(
                     "Neither {} nor embedded ONNX `character` metadata found",
                     dict_path.display()
                 ))
             })?
         } else {
-            return Err(OcrError::internal(format!(
+            return Err(SquizError::internal(format!(
                 "Missing dictionary file {}",
                 dict_path.display()
             )));
@@ -488,7 +488,7 @@ impl OcrEngine {
 }
 
 /// Estimate the initial EP label before `libonnxruntime.so` is lazily loaded.
-fn preview_ep_label(cfg: &OcrEngineConfig) -> &'static str {
+fn preview_ep_label(cfg: &SquizOcrConfig) -> &'static str {
     let gpu = probe_gpu_availability();
     match cfg.execution_provider {
         ExecutionProviderChoice::Cpu => "CPU",
@@ -513,7 +513,7 @@ fn preview_ep_label(cfg: &OcrEngineConfig) -> &'static str {
 }
 
 /// Evaluate the Headless GPU Cold-Start Crossover Law via `squiz_hw::WorkloadRouter`.
-fn route_ocr_workload(cfg: &OcrEngineConfig) -> squiz_hw::RouteDecision {
+fn route_ocr_workload(cfg: &SquizOcrConfig) -> squiz_hw::RouteDecision {
     let router = WorkloadRouter::host();
     let frames = cfg.expected_frames.max(1);
     let side = u64::from(cfg.det_limit_side.max(640));
@@ -584,8 +584,8 @@ fn try_build_xnnpack_ep(threads: usize) -> Option<ep::ExecutionProviderDispatch>
 fn build_session(
     env: &Environment,
     path: &Path,
-    cfg: &OcrEngineConfig,
-) -> Result<(Session, &'static str), OcrError> {
+    cfg: &SquizOcrConfig,
+) -> Result<(Session, &'static str), SquizError> {
     let cpu_ep = ep::CPU::default().with_arena_allocator(false).build();
     let gpu = probe_gpu_availability();
 
@@ -652,28 +652,28 @@ fn build_session(
     // Share the single ONNX global thread pool across det/rec/cls (halves thread count & glibc arenas)
     // and disable CPU memory arena hoarding so variable-shape OCR tensors return to the OS.
     let mut builder = Session::builder(env)
-        .map_err(|e| OcrError::internal(format!("ORT session builder error: {e}")))?
+        .map_err(|e| SquizError::internal(format!("ORT session builder error: {e}")))?
         .with_execution_providers(providers)
-        .map_err(|e| OcrError::internal(format!("ORT EP error: {e}")))?
+        .map_err(|e| SquizError::internal(format!("ORT EP error: {e}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| OcrError::internal(format!("ORT opt level error: {e}")))?
+        .map_err(|e| SquizError::internal(format!("ORT opt level error: {e}")))?
         .with_memory_pattern(false)
-        .map_err(|e| OcrError::internal(format!("ORT memory_pattern error: {e}")))?
+        .map_err(|e| SquizError::internal(format!("ORT memory_pattern error: {e}")))?
         .with_config_entry("session.set_denormal_as_zero", "1")
-        .map_err(|e| OcrError::internal(format!("ORT denormal config error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("ORT denormal config error: {e}")))?;
 
     if use_xnnpack_threads {
         // Avoid threadpool contention when XNNPACK owns its own intra-op threadpool
         builder = builder
             .with_intra_op_spinning(false)
-            .map_err(|e| OcrError::internal(format!("ORT intra_op_spinning error: {e}")))?
+            .map_err(|e| SquizError::internal(format!("ORT intra_op_spinning error: {e}")))?
             .with_intra_threads(1)
-            .map_err(|e| OcrError::internal(format!("ORT intra_threads error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("ORT intra_threads error: {e}")))?;
     }
 
     let session = builder
         .commit_from_file(path)
-        .map_err(|e| OcrError::internal(format!("Failed loading ONNX {}: {e}", path.display())))?;
+        .map_err(|e| SquizError::internal(format!("Failed loading ONNX {}: {e}", path.display())))?;
     Ok((session, ep_label))
 }
 
@@ -687,7 +687,7 @@ fn resolve_model_file(dir: &Path, int8_name: &str, fp32_name: &str, prefer_int8:
     dir.join(fp32_name)
 }
 
-fn resolve_ort_lib(lib_dir: &Path) -> Result<PathBuf, OcrError> {
+fn resolve_ort_lib(lib_dir: &Path) -> Result<PathBuf, SquizError> {
     let candidates = [
         lib_dir.join("libonnxruntime.so"),
         lib_dir.join("libonnxruntime.so.1"),
@@ -698,7 +698,7 @@ fn resolve_ort_lib(lib_dir: &Path) -> Result<PathBuf, OcrError> {
             return Ok(c);
         }
     }
-    Err(OcrError::internal(format!(
+    Err(SquizError::internal(format!(
         "libonnxruntime.so not found in {}",
         lib_dir.display()
     )))

@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::AppConfig;
-use crate::ocr_engine::OcrEngine;
+use crate::ocr_engine::SquizOcr;
 use crate::pdf::PdfEngine;
 use crate::run_conversion;
 use crate::types::ConvertMode;
 
 pub fn run_selftest(cfg: &AppConfig, local_dir: &Path) -> Result<(), String> {
-    let ocr = Arc::new(OcrEngine::new(cfg.ocr_cfg.clone()));
+    let ocr = Arc::new(SquizOcr::new(cfg.ocr_cfg.clone()));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,

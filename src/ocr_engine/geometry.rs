@@ -1,4 +1,4 @@
-//! Oriented bounding-box geometry: convex hull, minimum-area rectangle, and DBNet unclipping.
+//! Oriented bounding-box geometry: convex hull, minimum-area fitting, and quad expansion.
 
 /// Oriented 4-point quadrilateral in `[tl, tr, br, bl]` order (original image coordinates).
 #[derive(Debug, Clone)]
@@ -21,7 +21,7 @@ pub(crate) struct OrientedRect {
 }
 
 /// Andrew's monotone chain convex hull + edge-aligned minimum-area bounding rectangle.
-pub(crate) fn min_area_rect(points: &[(f32, f32)]) -> OrientedRect {
+pub(crate) fn fit_oriented_bounds(points: &[(f32, f32)]) -> OrientedRect {
     let hull = convex_hull(points);
     if hull.len() < 3 {
         let mut min_x = f32::INFINITY;
@@ -134,14 +134,14 @@ pub(crate) fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
     lower
 }
 
-/// Expand an oriented rectangle outward by DBNet distance `d = area * unclip_ratio / perimeter`.
-pub(crate) fn unclip_oriented_rect(r: OrientedRect, unclip_ratio: f32) -> [(f32, f32); 4] {
+/// Expand an oriented rectangle outward by `d = area * expansion_ratio / perimeter`.
+pub(crate) fn expand_oriented_quad(r: OrientedRect, expansion_ratio: f32) -> [(f32, f32); 4] {
     let w = r.half_w * 2.0;
     let h = r.half_h * 2.0;
     let area = w * h;
     let perim = 2.0 * (w + h);
     let d = if perim > 1e-4 {
-        (area * unclip_ratio) / perim
+        (area * expansion_ratio) / perim
     } else {
         1.0
     };
@@ -186,7 +186,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn min_area_rect_fits_tilted_strip_tightly() {
+    fn fit_oriented_bounds_tracks_tilted_strip_tightly() {
         let angle = 10.0_f32.to_radians();
         let (ca, sa) = (angle.cos(), angle.sin());
         let mut pts = Vec::new();
@@ -195,7 +195,7 @@ mod tests {
                 pts.push((x * ca - y * sa, x * sa + y * ca));
             }
         }
-        let r = min_area_rect(&pts);
+        let r = fit_oriented_bounds(&pts);
         let area = (r.half_w * 2.0) * (r.half_h * 2.0);
         assert!(
             area < 1050.0,

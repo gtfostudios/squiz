@@ -1,4 +1,4 @@
-//! # `gtfo-sandbox` — Unprivileged Linux `Landlock` + `W^X` `seccomp-bpf` Self-Sandbox
+//! Unprivileged Linux `Landlock` + `W^X` `seccomp-bpf` self-sandbox.
 //!
 //! Zero-root, self-contained kernel confinement crate that locks down untrusted parsers,
 //! browser engines, media converters, and network daemons in two irreversible layers on

@@ -11,9 +11,9 @@ use sqwsh::zip_mem::{read_zip_entry_bounded, read_zip_matching_bounded, ZipMemLi
 
 use crate::html::convert_html_bytes;
 use crate::pages::{clean_markdown, word_count};
-use crate::types::{ConversionResult, OcrError, PageResult};
+use crate::types::{DocumentOutput, SquizError, PageResult};
 
-pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<ConversionResult, OcrError> {
+pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<DocumentOutput, SquizError> {
     let md = match ext {
         ".docx" => parse_docx(raw)?,
         ".odt" => parse_odt(raw)?,
@@ -27,7 +27,7 @@ pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<ConversionResult, O
         ".tsv" => parse_delimited(raw, b'\t')?,
         ".rtf" => parse_rtf(raw),
         _ => {
-            return Err(OcrError::unsupported_media(format!(
+            return Err(SquizError::unsupported_media(format!(
                 "Unsupported office format ({ext})"
             )))
         }
@@ -36,7 +36,7 @@ pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<ConversionResult, O
     let md = clean_markdown(&md);
     let chars = md.chars().count();
     let words = word_count(&md);
-    Ok(ConversionResult {
+    Ok(DocumentOutput {
         markdown: md.clone(),
         pages: vec![PageResult {
             page: 1,
@@ -56,10 +56,10 @@ pub fn convert_office_bytes(raw: &[u8], ext: &str) -> Result<ConversionResult, O
     })
 }
 
-fn parse_docx(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_docx(raw: &[u8]) -> Result<String, SquizError> {
     // 1. Open OOXML ZIP archive via sqwsh bomb-capped reader and extract word/document.xml
     let xml_bytes = read_zip_entry_bounded(raw, "word/document.xml", ZipMemLimits::default())
-        .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe DOCX archive: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Invalid or unsafe DOCX archive: {e}")))?;
 
     // 2. Stream XML to emit headings, bullet lists, paragraphs, and Markdown tables
     let mut reader = XmlReader::from_reader(xml_bytes.as_slice());
@@ -171,7 +171,7 @@ fn parse_docx(raw: &[u8]) -> Result<String, OcrError> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(OcrError::bad_request(format!("Malformed DOCX XML: {e}"))),
+            Err(e) => return Err(SquizError::bad_request(format!("Malformed DOCX XML: {e}"))),
             _ => {}
         }
         buf.clear();
@@ -200,9 +200,9 @@ fn format_docx_paragraph(text: &str, style: &str, is_list: bool) -> String {
     text.to_string()
 }
 
-fn parse_spreadsheet(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_spreadsheet(raw: &[u8]) -> Result<String, SquizError> {
     let mut wb = open_workbook_auto_from_rs(Cursor::new(raw))
-        .map_err(|e| OcrError::bad_request(format!("Invalid spreadsheet: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Invalid spreadsheet: {e}")))?;
     let sheet_names: Vec<String> = wb.sheet_names().to_vec();
     let mut sections: Vec<String> = Vec::new();
 
@@ -243,7 +243,7 @@ fn format_cell(cell: &Data) -> String {
     }
 }
 
-fn parse_pptx(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_pptx(raw: &[u8]) -> Result<String, SquizError> {
     let entries = read_zip_matching_bounded(
         raw,
         |name| {
@@ -253,7 +253,7 @@ fn parse_pptx(raw: &[u8]) -> Result<String, OcrError> {
         },
         ZipMemLimits::default(),
     )
-    .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe PPTX archive: {e}")))?;
+    .map_err(|e| SquizError::bad_request(format!("Invalid or unsafe PPTX archive: {e}")))?;
 
     let mut slide_entries: Vec<(usize, Vec<u8>)> = entries
         .into_iter()
@@ -332,7 +332,7 @@ fn extract_drawingml_paragraphs(xml: &[u8]) -> Vec<String> {
     paras
 }
 
-fn parse_epub(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_epub(raw: &[u8]) -> Result<String, SquizError> {
     let mut entries = read_zip_matching_bounded(
         raw,
         |name| {
@@ -341,7 +341,7 @@ fn parse_epub(raw: &[u8]) -> Result<String, OcrError> {
         },
         ZipMemLimits::default(),
     )
-    .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe EPUB archive: {e}")))?;
+    .map_err(|e| SquizError::bad_request(format!("Invalid or unsafe EPUB archive: {e}")))?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut chapters = Vec::new();
@@ -354,7 +354,7 @@ fn parse_epub(raw: &[u8]) -> Result<String, OcrError> {
     Ok(chapters.join("\n\n---\n\n"))
 }
 
-fn parse_delimited(raw: &[u8], delimiter: u8) -> Result<String, OcrError> {
+fn parse_delimited(raw: &[u8], delimiter: u8) -> Result<String, SquizError> {
     let mut rdr = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -487,9 +487,9 @@ fn local_name(raw: &[u8]) -> &[u8] {
 }
 
 /// Pure-Rust OpenDocument Text (`.odt`) parser via `sqwsh` bounded ZIP + `quick-xml`.
-fn parse_odt(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_odt(raw: &[u8]) -> Result<String, SquizError> {
     let xml_bytes = read_zip_entry_bounded(raw, "content.xml", ZipMemLimits::default())
-        .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe ODT archive: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Invalid or unsafe ODT archive: {e}")))?;
 
     let mut reader = XmlReader::from_reader(xml_bytes.as_slice());
     reader.config_mut().trim_text(false);
@@ -542,7 +542,7 @@ fn parse_odt(raw: &[u8]) -> Result<String, OcrError> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(OcrError::bad_request(format!("Malformed ODT XML: {e}"))),
+            Err(e) => return Err(SquizError::bad_request(format!("Malformed ODT XML: {e}"))),
             _ => {}
         }
         buf.clear();
@@ -551,9 +551,9 @@ fn parse_odt(raw: &[u8]) -> Result<String, OcrError> {
 }
 
 /// Pure-Rust OpenDocument Presentation (`.odp`) parser via `sqwsh` bounded ZIP + `quick-xml`.
-fn parse_odp(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_odp(raw: &[u8]) -> Result<String, SquizError> {
     let xml_bytes = read_zip_entry_bounded(raw, "content.xml", ZipMemLimits::default())
-        .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe ODP archive: {e}")))?;
+        .map_err(|e| SquizError::bad_request(format!("Invalid or unsafe ODP archive: {e}")))?;
 
     let mut reader = XmlReader::from_reader(xml_bytes.as_slice());
     reader.config_mut().trim_text(false);
@@ -608,7 +608,7 @@ fn parse_odp(raw: &[u8]) -> Result<String, OcrError> {
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(e) => return Err(OcrError::bad_request(format!("Malformed ODP XML: {e}"))),
+            Err(e) => return Err(SquizError::bad_request(format!("Malformed ODP XML: {e}"))),
             _ => {}
         }
         buf.clear();
@@ -619,14 +619,14 @@ fn parse_odp(raw: &[u8]) -> Result<String, OcrError> {
 /// Full RFC 5322 / 2045 / 2047 / 2231 `.eml` parser backed by `mail-parser`.
 /// Supports multipart/mixed + multipart/alternative, RFC 2047 encoded headers,
 /// quoted-printable/base64 decoding, calendar `.ics` invites, and bounded attachment conversion.
-fn parse_eml(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_eml(raw: &[u8]) -> Result<String, SquizError> {
     const MAX_ATTACHMENTS: usize = 16;
     const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
     const MAX_ICS_BYTES: usize = 256 * 1024;
 
     let message = MessageParser::default()
         .parse(raw)
-        .ok_or_else(|| OcrError::bad_request("Malformed RFC 5322 email"))?;
+        .ok_or_else(|| SquizError::bad_request("Malformed RFC 5322 email"))?;
 
     let mut out = Vec::new();
 
@@ -766,7 +766,7 @@ fn format_address_list(addr: Option<&Address<'_>>) -> Option<String> {
     }
 }
 
-fn convert_embedded_entry(ext: &str, mime: &str, bytes: &[u8]) -> Option<Result<String, OcrError>> {
+fn convert_embedded_entry(ext: &str, mime: &str, bytes: &[u8]) -> Option<Result<String, SquizError>> {
     if ext == ".html" || ext == ".htm" || ext == ".xhtml" || mime == "text/html" {
         return Some(Ok(convert_html_bytes(bytes, None).0));
     }
@@ -823,7 +823,7 @@ pub(crate) fn sanitize_archive_heading(name: &str) -> String {
 }
 
 /// Bomb-capped `.zip` archive converter: extracts supported document entries and joins as Markdown.
-fn parse_zip_archive(raw: &[u8]) -> Result<String, OcrError> {
+fn parse_zip_archive(raw: &[u8]) -> Result<String, SquizError> {
     let mut entries = read_zip_matching_bounded(
         raw,
         |name| {
@@ -846,14 +846,14 @@ fn parse_zip_archive(raw: &[u8]) -> Result<String, OcrError> {
         },
         ZipMemLimits::default(),
     )
-    .map_err(|e| OcrError::bad_request(format!("Invalid or unsafe ZIP archive: {e}")))?;
+    .map_err(|e| SquizError::bad_request(format!("Invalid or unsafe ZIP archive: {e}")))?;
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut sections = Vec::new();
     for (name, bytes) in entries.into_iter().take(64) {
         let safe_name = sanitize_archive_heading(&name);
         let lower = name.to_ascii_lowercase();
-        let parsed: Result<String, OcrError> =
+        let parsed: Result<String, SquizError> =
             if lower.ends_with(".html") || lower.ends_with(".htm") {
                 Ok(convert_html_bytes(&bytes, None).0)
             } else if lower.ends_with(".docx") {

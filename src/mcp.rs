@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::config::AppConfig;
 use crate::fetcher::{build_safe_http_client, fetch_public_url};
-use crate::ocr_engine::OcrEngine;
+use crate::ocr_engine::SquizOcr;
 use crate::pages::supported_formats_map;
 use crate::pdf::PdfEngine;
 use crate::types::ConvertMode;
@@ -64,7 +64,7 @@ pub async fn run_mcp_stdio(cfg: AppConfig, raw_roots: Vec<PathBuf>) -> Result<()
 
     let mut ocr_cfg = cfg.ocr_cfg.clone();
     ocr_cfg.lifecycle = squiz_hw::LifecycleMode::PersistentDaemon;
-    let ocr = Arc::new(OcrEngine::new(ocr_cfg));
+    let ocr = Arc::new(SquizOcr::new(ocr_cfg));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
@@ -220,7 +220,7 @@ async fn handle_tool_call(
     args: &Value,
     cfg: &AppConfig,
     allowed_roots: &[PathBuf],
-    ocr: &Arc<OcrEngine>,
+    ocr: &Arc<SquizOcr>,
     pdf: &Arc<PdfEngine>,
     http_client: &OnceLock<Result<reqwest::Client, String>>,
 ) -> Result<String, String> {

@@ -16,10 +16,10 @@ use tokio::sync::Semaphore;
 
 use crate::config::AppConfig;
 use crate::fetcher::{build_safe_http_client, fetch_public_url};
-use crate::ocr_engine::OcrEngine;
+use crate::ocr_engine::SquizOcr;
 use crate::pages::supported_formats_map;
 use crate::pdf::PdfEngine;
-use crate::types::{ConvertMode, ConvertResponse, FormatsResponse, HealthResponse, OcrError};
+use crate::types::{ConvertMode, ConvertResponse, FormatsResponse, HealthResponse, SquizError};
 use crate::{build_response, run_conversion, sha256_hex};
 
 struct AppState {
@@ -28,17 +28,17 @@ struct AppState {
     max_pdf_pages: usize,
     active_jobs: AtomicUsize,
     job_semaphore: Semaphore,
-    ocr: Arc<OcrEngine>,
+    ocr: Arc<SquizOcr>,
     pdf: Arc<PdfEngine>,
     http_client: OnceLock<Result<Client, String>>,
 }
 
 impl AppState {
-    fn get_http_client(&self) -> Result<&Client, OcrError> {
+    fn get_http_client(&self) -> Result<&Client, SquizError> {
         let res = self
             .http_client
             .get_or_init(|| build_safe_http_client().map_err(|e| e.detail));
-        res.as_ref().map_err(|msg| OcrError::internal(msg.clone()))
+        res.as_ref().map_err(|msg| SquizError::internal(msg.clone()))
     }
 }
 
@@ -87,10 +87,10 @@ struct UrlConvertPayload {
 }
 
 /// Build the configured Axum `Router` (reusable in integration tests without spawning a socket).
-pub fn build_router(cfg: &AppConfig) -> (Router, Arc<OcrEngine>) {
+pub fn build_router(cfg: &AppConfig) -> (Router, Arc<SquizOcr>) {
     let mut ocr_cfg = cfg.ocr_cfg.clone();
     ocr_cfg.lifecycle = squiz_hw::LifecycleMode::PersistentDaemon;
-    let ocr = Arc::new(OcrEngine::new(ocr_cfg));
+    let ocr = Arc::new(SquizOcr::new(ocr_cfg));
     let pdf = Arc::new(PdfEngine::spawn(
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
@@ -236,7 +236,7 @@ struct ParsedConvertInput {
 async fn convert_handler(
     State(state): State<Arc<AppState>>,
     req: Request,
-) -> Result<Json<ConvertResponse>, OcrError> {
+) -> Result<Json<ConvertResponse>, SquizError> {
     let started = Instant::now();
     let _job_guard = ActiveJobGuard::enter(&state.active_jobs);
 
@@ -262,16 +262,16 @@ async fn convert_handler(
     } = if ct.starts_with("multipart/form-data") {
         let multipart = axum::extract::FromRequest::from_request(req, &state)
             .await
-            .map_err(|e| OcrError::bad_request(format!("Invalid multipart payload: {e}")))?;
+            .map_err(|e| SquizError::bad_request(format!("Invalid multipart payload: {e}")))?;
         parse_multipart(multipart, state.max_file_bytes).await?
     } else if ct.contains("application/json") {
         let Json(body): Json<Base64ConvertPayload> =
             axum::extract::FromRequest::from_request(req, &state)
                 .await
-                .map_err(|e| OcrError::bad_request(format!("Invalid JSON payload: {e}")))?;
+                .map_err(|e| SquizError::bad_request(format!("Invalid JSON payload: {e}")))?;
         parse_base64_payload(body, state.max_file_bytes)?
     } else {
-        return Err(OcrError::bad_request(
+        return Err(SquizError::bad_request(
             "Provide multipart `file` or JSON `file_base64`.",
         ));
     };
@@ -280,7 +280,7 @@ async fn convert_handler(
         .job_semaphore
         .acquire()
         .await
-        .map_err(|_| OcrError::internal("Concurrency semaphore closed"))?;
+        .map_err(|_| SquizError::internal("Concurrency semaphore closed"))?;
 
     let input_len = raw.len();
     let sha = sha256_hex(&raw);
@@ -305,7 +305,7 @@ async fn convert_handler(
         )
     })
     .await
-    .map_err(|e| OcrError::internal(format!("Conversion task join error: {e}")))??;
+    .map_err(|e| SquizError::internal(format!("Conversion task join error: {e}")))??;
 
     let latency_ms = started.elapsed().as_millis() as u64;
     Ok(Json(build_response(
@@ -325,13 +325,13 @@ async fn convert_handler(
 async fn convert_url_handler(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UrlConvertPayload>,
-) -> Result<Json<ConvertResponse>, OcrError> {
+) -> Result<Json<ConvertResponse>, SquizError> {
     let started = Instant::now();
     let _job_guard = ActiveJobGuard::enter(&state.active_jobs);
 
     let raw_url = body.url.as_deref().unwrap_or("").trim().to_string();
     if raw_url.is_empty() {
-        return Err(OcrError::bad_request("Missing required `url` parameter."));
+        return Err(SquizError::bad_request("Missing required `url` parameter."));
     }
 
     let mode = ConvertMode::parse(body.mode.as_deref().unwrap_or("auto"));
@@ -351,7 +351,7 @@ async fn convert_url_handler(
         .job_semaphore
         .acquire()
         .await
-        .map_err(|_| OcrError::internal("Concurrency semaphore closed"))?;
+        .map_err(|_| SquizError::internal("Concurrency semaphore closed"))?;
 
     let input_len = raw.len();
     let sha = sha256_hex(&raw);
@@ -377,7 +377,7 @@ async fn convert_url_handler(
         )
     })
     .await
-    .map_err(|e| OcrError::internal(format!("Conversion task join error: {e}")))??;
+    .map_err(|e| SquizError::internal(format!("Conversion task join error: {e}")))??;
 
     let latency_ms = started.elapsed().as_millis() as u64;
     Ok(Json(build_response(
@@ -397,7 +397,7 @@ async fn convert_url_handler(
 async fn parse_multipart(
     mut multipart: Multipart,
     max_file_bytes: usize,
-) -> Result<ParsedConvertInput, OcrError> {
+) -> Result<ParsedConvertInput, SquizError> {
     let mut raw: Option<Vec<u8>> = None;
     let mut filename = "upload".to_string();
     let mut content_type: Option<String> = None;
@@ -413,7 +413,7 @@ async fn parse_multipart(
     while let Some(mut field) = multipart
         .next_field()
         .await
-        .map_err(|e| OcrError::bad_request(format!("Malformed multipart field: {e}")))?
+        .map_err(|e| SquizError::bad_request(format!("Malformed multipart field: {e}")))?
     {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
@@ -428,10 +428,10 @@ async fn parse_multipart(
                 while let Some(chunk) = field
                     .chunk()
                     .await
-                    .map_err(|e| OcrError::bad_request(format!("Upload read failed: {e}")))?
+                    .map_err(|e| SquizError::bad_request(format!("Upload read failed: {e}")))?
                 {
                     if buf.len() + chunk.len() > max_file_bytes {
-                        return Err(OcrError::payload_too_large(format!(
+                        return Err(SquizError::payload_too_large(format!(
                             "File exceeds maximum size of {max_file_bytes} bytes."
                         )));
                     }
@@ -493,7 +493,7 @@ async fn parse_multipart(
     }
 
     let bytes = raw
-        .ok_or_else(|| OcrError::bad_request("Missing `file` upload or `file_base64` payload."))?;
+        .ok_or_else(|| SquizError::bad_request("Missing `file` upload or `file_base64` payload."))?;
     Ok(ParsedConvertInput {
         raw: bytes,
         filename,
@@ -512,7 +512,7 @@ async fn parse_multipart(
 fn parse_base64_payload(
     body: Base64ConvertPayload,
     max_file_bytes: usize,
-) -> Result<ParsedConvertInput, OcrError> {
+) -> Result<ParsedConvertInput, SquizError> {
     let raw_b64 = body.file_base64.unwrap_or_default();
     let b64 = match raw_b64.split_once(',') {
         Some((_, after)) => after,
@@ -521,23 +521,23 @@ fn parse_base64_payload(
     .trim();
 
     if b64.is_empty() {
-        return Err(OcrError::bad_request(
+        return Err(SquizError::bad_request(
             "Missing `file` upload or `file_base64` payload.",
         ));
     }
 
     let max_b64_len = (max_file_bytes * 4) / 3 + 64;
     if b64.len() > max_b64_len {
-        return Err(OcrError::payload_too_large(format!(
+        return Err(SquizError::payload_too_large(format!(
             "File exceeds maximum size of {max_file_bytes} bytes."
         )));
     }
 
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(b64)
-        .map_err(|_| OcrError::bad_request("Invalid base64 payload."))?;
+        .map_err(|_| SquizError::bad_request("Invalid base64 payload."))?;
     if decoded.len() > max_file_bytes {
-        return Err(OcrError::payload_too_large(format!(
+        return Err(SquizError::payload_too_large(format!(
             "File exceeds maximum size of {max_file_bytes} bytes."
         )));
     }

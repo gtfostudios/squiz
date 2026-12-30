@@ -1,21 +1,23 @@
-//! PP-OCRv4 DBNet text detection and connected-component oriented-quad extraction.
+//! PP-OCRv4 text detection and connected-component oriented-quad extraction.
 
 use fast_image_resize as fr;
 use image::RgbImage;
 use ort::session::Session;
 use ort::value::TensorRef;
 
-use super::geometry::{dist, min_area_rect, order_quad_points, unclip_oriented_rect, OrientedQuad};
+use super::geometry::{
+    dist, expand_oriented_quad, fit_oriented_bounds, order_quad_points, OrientedQuad,
+};
 use super::warp::resize_rgb_into;
-use super::{ScratchBuffers, DET_BOX_THRESH, DET_MAX_CANDIDATES, DET_THRESH, DET_UNCLIP_RATIO};
-use crate::types::OcrError;
+use super::{ScratchBuffers, DET_BOX_THRESH, DET_MAX_CANDIDATES, DET_QUAD_EXPANSION, DET_THRESH};
+use crate::types::SquizError;
 
 pub(crate) fn run_detection(
     det: &mut Session,
     scratch: &mut ScratchBuffers,
     img: &RgbImage,
     limit_side: u32,
-) -> Result<Vec<OrientedQuad>, OcrError> {
+) -> Result<Vec<OrientedQuad>, SquizError> {
     // 1. Scale down longest side to `limit_side` (multiple of 32) so DBNet stays fast and low-RAM
     let orig_w = img.width();
     let orig_h = img.height();
@@ -59,20 +61,20 @@ pub(crate) fn run_detection(
         [1usize, 3, det_h as usize, det_w as usize],
         &*tensor_slice,
     ))
-    .map_err(|e| OcrError::internal(format!("Det tensor error: {e}")))?;
+    .map_err(|e| SquizError::internal(format!("Det tensor error: {e}")))?;
     let outputs = det
         .run(ort::inputs!["x" => input_tensor])
-        .map_err(|e| OcrError::internal(format!("Det inference error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("Det inference error: {e}")))?;
 
     let (shape, prob_map) = outputs[0]
         .try_extract_tensor::<f32>()
-        .map_err(|e| OcrError::internal(format!("Det output extract error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("Det output extract error: {e}")))?;
 
     let out_h = shape[2] as usize;
     let out_w = shape[3] as usize;
 
-    // 3. Extract oriented 4-point quads via connected components + rotating-calipers minAreaRect
-    Ok(extract_dbnet_quads(
+    // 3. Extract oriented 4-point quads via connected components + minimum-area OBB fitting
+    Ok(extract_text_quads(
         prob_map,
         out_w,
         out_h,
@@ -82,7 +84,7 @@ pub(crate) fn run_detection(
     ))
 }
 
-fn extract_dbnet_quads(
+fn extract_text_quads(
     prob: &[f32],
     w: usize,
     h: usize,
@@ -213,9 +215,9 @@ fn extract_dbnet_quads(
                 continue;
             }
 
-            let rect = min_area_rect(boundary);
-            let unclipped = unclip_oriented_rect(rect, DET_UNCLIP_RATIO);
-            let ordered = order_quad_points(unclipped);
+            let rect = fit_oriented_bounds(boundary);
+            let expanded = expand_oriented_quad(rect, DET_QUAD_EXPANSION);
+            let ordered = order_quad_points(expanded);
 
             let mut pts = [(0.0f32, 0.0f32); 4];
             let mut qx1 = f32::INFINITY;

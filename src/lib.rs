@@ -22,14 +22,14 @@ pub mod types;
 use sha2::{Digest, Sha256};
 
 use crate::html::convert_html_bytes;
-use crate::ocr_engine::OcrEngine;
+use crate::ocr_engine::SquizOcr;
 use crate::office::convert_office_bytes;
 use crate::pages::{
     clean_markdown, detect_extension, word_count, HTML_EXTS, IMAGE_EXTS, OFFICE_EXTS, TEXT_EXTS,
 };
 use crate::pdf::PdfEngine;
 use crate::types::{
-    ConversionResult, ConvertMetadata, ConvertMode, ConvertResponse, OcrError, PageResult,
+    DocumentOutput, ConvertMetadata, ConvertMode, ConvertResponse, SquizError, PageResult,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -95,14 +95,14 @@ pub fn run_conversion(
     max_file_bytes: usize,
     single_column: bool,
     include_boxes: bool,
-    ocr: &OcrEngine,
+    ocr: &SquizOcr,
     pdf: &PdfEngine,
-) -> Result<ConversionResult, OcrError> {
+) -> Result<DocumentOutput, SquizError> {
     if raw.is_empty() {
-        return Err(OcrError::bad_request("Input file is empty."));
+        return Err(SquizError::bad_request("Input file is empty."));
     }
     if raw.len() > max_file_bytes {
-        return Err(OcrError::payload_too_large(format!(
+        return Err(SquizError::payload_too_large(format!(
             "File exceeds maximum size of {max_file_bytes} bytes."
         )));
     }
@@ -120,7 +120,7 @@ pub fn run_conversion(
         let (md, title) = convert_html_bytes(&raw, base_url);
         let chars = md.chars().count();
         let words = word_count(&md);
-        return Ok(ConversionResult {
+        return Ok(DocumentOutput {
             markdown: md.clone(),
             pages: vec![PageResult {
                 page: 1,
@@ -150,7 +150,7 @@ pub fn run_conversion(
         let md = clean_markdown(&text);
         let chars = md.chars().count();
         let words = word_count(&md);
-        return Ok(ConversionResult {
+        return Ok(DocumentOutput {
             markdown: md.clone(),
             pages: vec![PageResult {
                 page: 1,
@@ -170,7 +170,7 @@ pub fn run_conversion(
         });
     }
 
-    Err(OcrError::unsupported_media(format!(
+    Err(SquizError::unsupported_media(format!(
         "Unsupported file format ({ext})"
     )))
 }
@@ -181,7 +181,7 @@ pub fn build_response(
     filename: String,
     input_bytes: usize,
     sha256: Option<String>,
-    res: ConversionResult,
+    res: DocumentOutput,
     latency_ms: u64,
     include_pages: bool,
     include_chunks: bool,

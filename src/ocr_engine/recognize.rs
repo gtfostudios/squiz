@@ -7,13 +7,13 @@ use ort::value::TensorRef;
 
 use super::warp::resize_rgb_into;
 use super::{ScratchBuffers, CLS_IMG_H, CLS_IMG_W, CLS_THRESH, REC_IMG_H, REC_MAX_W};
-use crate::types::OcrError;
+use crate::types::SquizError;
 
 pub(crate) fn run_angle_cls(
     cls: &mut Session,
     scratch: &mut ScratchBuffers,
     crops: &mut [(usize, RgbImage)],
-) -> Result<(), OcrError> {
+) -> Result<(), SquizError> {
     const CLS_BATCH: usize = 16;
     let hw = (CLS_IMG_W as usize) * (CLS_IMG_H as usize);
 
@@ -62,13 +62,13 @@ pub(crate) fn run_angle_cls(
             [bs, 3, CLS_IMG_H as usize, CLS_IMG_W as usize],
             &*data,
         ))
-        .map_err(|e| OcrError::internal(format!("Cls tensor error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("Cls tensor error: {e}")))?;
         let outputs = cls
             .run(ort::inputs!["x" => tensor])
-            .map_err(|e| OcrError::internal(format!("Cls inference error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("Cls inference error: {e}")))?;
         let (_, probs) = outputs[0]
             .try_extract_tensor::<f32>()
-            .map_err(|e| OcrError::internal(format!("Cls extract error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("Cls extract error: {e}")))?;
 
         for (b, (_, crop)) in chunk.iter_mut().enumerate() {
             let p0 = probs.get(b * 2).copied().unwrap_or(1.0);
@@ -87,7 +87,7 @@ pub(crate) fn run_recognition(
     vocab: &[String],
     scratch: &mut ScratchBuffers,
     crops: &[(usize, RgbImage)],
-) -> Result<Vec<(usize, String, f32)>, OcrError> {
+) -> Result<Vec<(usize, String, f32)>, SquizError> {
     // 1. Sort crop indices by target width so adaptive mini-batches minimize zero-padding & peak tensor RAM
     let mut items: Vec<(usize, u32)> = crops
         .iter()
@@ -169,14 +169,14 @@ pub(crate) fn run_recognition(
             [bs, 3, REC_IMG_H as usize, pad_w as usize],
             &*data,
         ))
-        .map_err(|e| OcrError::internal(format!("Rec tensor error: {e}")))?;
+        .map_err(|e| SquizError::internal(format!("Rec tensor error: {e}")))?;
         let outputs = rec
             .run(ort::inputs!["x" => tensor])
-            .map_err(|e| OcrError::internal(format!("Rec inference error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("Rec inference error: {e}")))?;
 
         let (shape, logits) = outputs[0]
             .try_extract_tensor::<f32>()
-            .map_err(|e| OcrError::internal(format!("Rec extract error: {e}")))?;
+            .map_err(|e| SquizError::internal(format!("Rec extract error: {e}")))?;
 
         let seq_len = shape[1] as usize;
         let num_classes = shape[2] as usize;

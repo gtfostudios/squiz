@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn explicit_config_takes_precedence_over_local() {
-        let tmp = env::temp_dir().join(format!("gtfo-cfg-path-test-{}", std::process::id()));
+        let tmp = env::temp_dir().join(format!("cfg-path-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let local = tmp.join("demo.toml");
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_target_cleanly() {
-        let tmp = env::temp_dir().join(format!("gtfo-cfg-atomic-test-{}", std::process::id()));
+        let tmp = env::temp_dir().join(format!("cfg-atomic-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let target = tmp.join("service.toml");

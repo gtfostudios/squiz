@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config_audit::audit_toml_keys;
 use crate::config_paths::discover_config_file;
-use crate::ocr_engine::{ExecutionProviderChoice, OcrEngineConfig, QuantizedPolicy};
+use crate::ocr_engine::{ExecutionProviderChoice, SquizOcrConfig, QuantizedPolicy};
 use squiz_hw::{LifecycleMode, SandboxMode};
 
 const KNOWN_CONFIG_KEYS: &[&str] = &[
@@ -156,7 +156,7 @@ pub struct AppConfig {
     pub max_concurrent: usize,
     pub idle_unload_secs: u64,
     pub sandbox_mode: SandboxMode,
-    pub ocr_cfg: OcrEngineConfig,
+    pub ocr_cfg: SquizOcrConfig,
 }
 
 fn parse_sandbox_mode(raw: &str) -> Result<SandboxMode, String> {
@@ -171,7 +171,7 @@ fn parse_sandbox_mode(raw: &str) -> Result<SandboxMode, String> {
 }
 
 impl AppConfig {
-    /// Load configuration from optional TOML file, then overlay `OCR_*` env vars.
+    /// Load configuration from optional TOML file, then overlay `SQUIZ_*` env vars.
     pub fn load(
         config_path: Option<&Path>,
         host_override: Option<&str>,
@@ -325,7 +325,7 @@ impl AppConfig {
             max_concurrent: fc.limits.max_concurrent.max(1),
             idle_unload_secs: fc.ocr.idle_unload_secs,
             sandbox_mode,
-            ocr_cfg: OcrEngineConfig {
+            ocr_cfg: SquizOcrConfig {
                 lib_dir,
                 models_dir,
                 threads: fc.ocr.threads.max(1),
