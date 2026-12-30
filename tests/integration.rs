@@ -567,3 +567,111 @@ fn cli_parallel_batch_incremental_and_skip_unsupported() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_ai_mode_selftest_convert_batch_setup_and_errors() {
+    let bin = env!("CARGO_BIN_EXE_squiz");
+
+    // 1. `squiz selftest --ai --top 2` emits `@squiz`, bounded `#tests[2/4]`, and omission receipt
+    let self_out = Command::new(bin)
+        .args([
+            "selftest",
+            "--ai",
+            "--top",
+            "2",
+            "--dir",
+            "/nonexistent-dir-squiz",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        self_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&self_out.stderr)
+    );
+    let self_stdout = String::from_utf8(self_out.stdout).unwrap();
+    assert!(self_stdout.starts_with("@squiz cmd=selftest status=pass passed=4 failed=0 total=4 "));
+    assert!(self_stdout
+        .contains("#tests[2/4]\tsource\tfile\tstatus\tpages\twords\tmethod\tms\tdetail\n"));
+    assert!(self_stdout.contains("> omitted=2 next=\"squiz selftest --ai --top 4\"\n"));
+    assert!(!self_stdout.contains('\x1b'));
+
+    // 2. `squiz setup --dry-run --ai` emits `@squiz cmd=setup` + `#artifacts`
+    let setup_out = Command::new(bin)
+        .args(["setup", "--dry-run", "--ai", "--dir", "/tmp/squiz-ai-dry"])
+        .output()
+        .unwrap();
+    assert!(setup_out.status.success());
+    let setup_stdout = String::from_utf8(setup_out.stdout).unwrap();
+    assert!(setup_stdout.starts_with("@squiz cmd=setup mode=dry-run "));
+    assert!(setup_stdout.contains("#artifacts[6/6]\tkind\tname\tpin\tstatus\turl\n"));
+
+    // 3. `squiz convert <file> --ai` and batch `squiz convert <dir> --out-dir <out> --ai --top 1`
+    let root = std::env::temp_dir().join(format!("squiz-ai-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("src");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&src).unwrap();
+    let html_path = src.join("report.html");
+    std::fs::write(
+        &html_path,
+        "<html><head><title>Q4\tSummary</title></head><body><h1>Revenue</h1><p>Steady growth.</p><h2>Notes</h2><p>Clean output.</p></body></html>",
+    )
+    .unwrap();
+    std::fs::write(src.join("table.csv"), "a,b\n1,2\n").unwrap();
+
+    let conv_out = Command::new(bin)
+        .args(["convert", &html_path.to_string_lossy(), "--ai", "--chunks"])
+        .output()
+        .unwrap();
+    assert!(conv_out.status.success());
+    let conv_stdout = String::from_utf8(conv_out.stdout).unwrap();
+    assert!(conv_stdout.starts_with(
+        "@squiz cmd=convert file=report.html ext=.html method=html_markdown pages=1/1 "
+    ));
+    assert!(conv_stdout.contains("title=Q4_Summary\n"));
+    assert!(conv_stdout.contains("#pages[1/1]\tpage\tmethod\twords\tchars\tconf\tpreview\n"));
+    assert!(conv_stdout.contains("#toc[2/2]\tlevel\theading\n"));
+    assert!(conv_stdout.contains("#chunks["));
+
+    let batch_out = Command::new(bin)
+        .args([
+            "convert",
+            &src.to_string_lossy(),
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "--ai",
+            "--top",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(batch_out.status.success());
+    let batch_stdout = String::from_utf8(batch_out.stdout).unwrap();
+    assert!(batch_stdout.starts_with("@squiz cmd=convert-batch status=ok "));
+    assert!(batch_stdout.contains("#files[1/2]\tfile\tstatus\text\tpages\twords\tms\tdetail\n"));
+    assert!(batch_stdout.contains("> omitted=1 next="));
+    assert!(out_dir.join("report.html.md").is_file());
+    assert!(out_dir.join("table.csv.md").is_file());
+
+    // 4. `--ai` errors emit single-line `!err squiz:` on stderr
+    let err_out = Command::new(bin)
+        .args(["convert", "/nonexistent-squiz-file.pdf", "--ai"])
+        .output()
+        .unwrap();
+    assert!(!err_out.status.success());
+    let err_stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert_eq!(err_stderr.lines().count(), 1);
+    assert!(err_stderr.starts_with("!err squiz: "));
+
+    let conflict_out = Command::new(bin)
+        .args(["convert", &html_path.to_string_lossy(), "--ai", "--json"])
+        .output()
+        .unwrap();
+    assert!(!conflict_out.status.success());
+    let conflict_stderr = String::from_utf8(conflict_out.stderr).unwrap();
+    assert_eq!(conflict_stderr.lines().count(), 1);
+    assert!(conflict_stderr.starts_with("!err squiz: --ai and --json cannot be combined"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

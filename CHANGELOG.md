@@ -4,6 +4,11 @@ All notable changes to `squiz` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Agent-Compact CLI Output (`--ai`, `--top`, `src/ai_render.rs`):** Added global `--ai` across CLI inspection and summary subcommands (`convert`, `selftest`, `status`, `setup`, `init`) plus `--top <N>` (default `25`, `0` for all) on `convert` and `selftest`. Emits single-line `@squiz` scalar headers with explicit units, schema-once `#pages`, `#toc`, `#chunks`, `#boxes`, `#files`, `#tests`, and `#artifacts` TSV tables, 60/40 middle-truncation (`head~tail`), `> omitted=N next="..."` truncation receipts, single-line sanitization with `-` for empty cells, zero ANSI chrome, and single-line `!err squiz:` stderr errors while preserving default Markdown/human and `--json` output and `#![forbid(unsafe_code)]`.
+
 ## [0.4.8] - 2026-12-30
 
 ### Added

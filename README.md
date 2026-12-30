@@ -93,12 +93,18 @@ squiz convert invoice.pdf --frontmatter
 # Force OCR on a scanned PDF and emit structured JSON with RAG chunks and bounding boxes
 squiz convert scan.pdf --mode ocr --pages 1-5 --json --chunks --boxes -o scan.json
 
+# Inspect a document or batch directory with agent-compact `@squiz` + TSV summaries (`--ai`)
+squiz convert invoice.pdf --ai --top 25
+squiz selftest --ai
+
 # Batch-convert an entire folder in parallel with SHA-256 incremental skip caching
 squiz convert ./docs --out-dir ./markdown --frontmatter --incremental -j 4
 
 # Expose squiz directly to AI agents as a root-confined stdio MCP server
 squiz mcp --root ./docs
 ```
+
+Passing `--ai` to `convert`, `selftest`, `status`, `setup`, or `init` emits a single-line `@squiz` summary header with explicit units, schema-once `#section[shown/total]` TSV tables capped by `--top <N>` (default `25`, `0` for all), explicit `> omitted=N next="..."` receipts when clipped, zero ANSI escapes, and single-line `!err squiz:` errors on stderr while keeping default Markdown/human output and `--json` unchanged.
 
 ### 4. Run as a Loopback HTTP Daemon
 

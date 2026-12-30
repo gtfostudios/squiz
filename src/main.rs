@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use clap::error::ErrorKind;
 use clap::Parser;
 
+use squiz::ai_render::format_ai_error;
 use squiz::cli::{
     run_convert_cli, run_init, run_selftest, run_setup, run_status, Cli, Commands, ConvertCliOpts,
 };
@@ -21,7 +23,22 @@ fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let raw_ai_hint = std::env::args_os().any(|a| a == "--ai");
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) || !raw_ai_hint
+            {
+                err.exit();
+            }
+            eprintln!("{}", format_ai_error(&err.to_string(), None));
+            std::process::exit(2);
+        }
+    };
+    let as_ai = cli.ai;
     let cfg_path = cli.config.as_deref();
 
     let result: Result<(), String> = match cli.command {
@@ -55,6 +72,7 @@ fn main() {
             incremental,
             jobs,
             strict,
+            top,
             lib_dir,
             models_dir,
         }) => match AppConfig::load(
@@ -71,6 +89,8 @@ fn main() {
                     mode_raw: mode,
                     pages,
                     as_json: json,
+                    as_ai,
+                    top,
                     include_chunks: chunks,
                     include_plain_text: plain_text,
                     include_boxes: boxes,
@@ -102,11 +122,13 @@ fn main() {
                 dry_run,
                 force,
                 allow_unverified,
+                as_ai,
             ))
         }),
-        Some(Commands::Init { output, force }) => run_init(&output, force),
+        Some(Commands::Init { output, force }) => run_init(&output, force, as_ai),
         Some(Commands::Selftest {
             dir,
+            top,
             lib_dir,
             models_dir,
         }) => match AppConfig::load(
@@ -116,11 +138,11 @@ fn main() {
             lib_dir.as_deref(),
             models_dir.as_deref(),
         ) {
-            Ok(cfg) => run_selftest(&cfg, &dir),
+            Ok(cfg) => run_selftest(&cfg, &dir, as_ai, top),
             Err(e) => Err(e),
         },
         Some(Commands::Status { url, json }) => {
-            build_tokio_runtime().and_then(|rt| rt.block_on(run_status(&url, json)))
+            build_tokio_runtime().and_then(|rt| rt.block_on(run_status(&url, json, as_ai)))
         }
         Some(Commands::Mcp {
             roots,
@@ -137,7 +159,11 @@ fn main() {
     };
 
     if let Err(err) = result {
-        eprintln!("[squiz] Error: {err}");
+        if as_ai {
+            eprintln!("{}", format_ai_error(&err, None));
+        } else {
+            eprintln!("[squiz] Error: {err}");
+        }
         std::process::exit(1);
     }
 }

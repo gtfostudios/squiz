@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use crate::ai_render::{render_convert_ai, render_convert_batch_ai, BatchAiRow};
 use crate::config::AppConfig;
 use crate::ocr_engine::SquizOcr;
 use crate::pages::word_count;
@@ -19,6 +20,8 @@ pub struct ConvertCliOpts {
     pub mode_raw: String,
     pub pages: Option<String>,
     pub as_json: bool,
+    pub as_ai: bool,
+    pub top: Option<usize>,
     pub include_chunks: bool,
     pub include_plain_text: bool,
     pub include_boxes: bool,
@@ -36,6 +39,9 @@ pub fn run_convert_cli(
     target: &Path,
     opts: &ConvertCliOpts,
 ) -> Result<(), String> {
+    if opts.as_json && opts.as_ai {
+        return Err("--ai and --json cannot be combined (pass either --ai or --json)".to_string());
+    }
     if target.is_dir() {
         return run_batch_convert_dir(cfg, target, opts);
     }
@@ -81,12 +87,16 @@ pub fn run_convert_cli(
     if let Some(dest) = opts.out_path.as_deref() {
         std::fs::write(dest, &payload)
             .map_err(|e| format!("Failed writing {}: {e}", dest.display()))?;
-        eprintln!(
-            "Converted {} -> {} ({} ms)",
-            target.display(),
-            dest.display(),
-            latency_ms
-        );
+        if !opts.as_ai {
+            eprintln!(
+                "Converted {} -> {} ({} ms)",
+                target.display(),
+                dest.display(),
+                latency_ms
+            );
+        }
+    } else if opts.as_ai {
+        print!("{payload}");
     } else {
         println!("{payload}");
     }
@@ -101,7 +111,18 @@ fn render_output_payload(
     latency_ms: u64,
     opts: &ConvertCliOpts,
 ) -> Result<String, String> {
-    if opts.as_json {
+    if opts.as_ai {
+        Ok(render_convert_ai(
+            filename,
+            input_len,
+            sha,
+            &res,
+            latency_ms,
+            opts.include_chunks,
+            opts.include_boxes,
+            opts.top,
+        ))
+    } else if opts.as_json {
         let resp = build_response(
             None,
             filename.to_string(),
@@ -174,6 +195,7 @@ fn run_batch_convert_dir(
     let mode = ConvertMode::parse(&opts.mode_raw);
 
     let queue = Mutex::new(VecDeque::from(files));
+    let ai_rows: Mutex<Vec<BatchAiRow>> = Mutex::new(Vec::new());
     let converted = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
     let unsupported = AtomicUsize::new(0);
@@ -184,6 +206,7 @@ fn run_batch_convert_dir(
     thread::scope(|scope| {
         for _ in 0..jobs {
             let queue = &queue;
+            let ai_rows = &ai_rows;
             let converted = &converted;
             let skipped = &skipped;
             let unsupported = &unsupported;
@@ -200,6 +223,7 @@ fn run_batch_convert_dir(
                 let Some(path) = path else { break };
 
                 let rel = path.strip_prefix(src_dir).unwrap_or(&path);
+                let rel_display = rel.display().to_string();
                 let ext_out = if opts.as_json { "json" } else { "md" };
                 let mut dest = out_dir.join(rel);
                 let stem = dest
@@ -212,7 +236,21 @@ fn run_batch_convert_dir(
                 let raw = match std::fs::read(&path) {
                     Ok(b) => b,
                     Err(e) => {
-                        eprintln!("  [FAIL] {}: {e}", rel.display());
+                        if opts.as_ai {
+                            if let Ok(mut rows) = ai_rows.lock() {
+                                rows.push(BatchAiRow {
+                                    file: rel_display,
+                                    status: "FAIL",
+                                    ext: String::new(),
+                                    pages: 0,
+                                    words: 0,
+                                    ms: 0,
+                                    detail: e.to_string(),
+                                });
+                            }
+                        } else {
+                            eprintln!("  [FAIL] {}: {e}", rel.display());
+                        }
                         failed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -226,6 +264,23 @@ fn run_batch_convert_dir(
                         .unwrap_or(false)
                 {
                     skipped.fetch_add(1, Ordering::Relaxed);
+                    if opts.as_ai {
+                        if let Ok(mut rows) = ai_rows.lock() {
+                            rows.push(BatchAiRow {
+                                file: rel_display,
+                                status: "CACHED",
+                                ext: path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(|e| format!(".{e}"))
+                                    .unwrap_or_default(),
+                                pages: 0,
+                                words: 0,
+                                ms: 0,
+                                detail: String::new(),
+                            });
+                        }
+                    }
                     continue;
                 }
 
@@ -251,21 +306,60 @@ fn run_batch_convert_dir(
                 ) {
                     Ok(res) => {
                         let dt = t0.elapsed().as_millis() as u64;
+                        let ext_det = res.detected_ext.clone();
+                        let proc_pages = res.processed_pages;
+                        let doc_words = word_count(&res.markdown);
                         if let Some(parent) = dest.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
+                        // Batch writes Markdown/JSON files to `out_dir` even when `--ai` summarizes on stdout.
+                        let file_opts = if opts.as_ai {
+                            let mut cloned = opts.clone();
+                            cloned.as_ai = false;
+                            cloned
+                        } else {
+                            opts.clone()
+                        };
                         let payload = match render_output_payload(
-                            &filename, input_len, &sha, res, dt, opts,
+                            &filename, input_len, &sha, res, dt, &file_opts,
                         ) {
                             Ok(p) => p,
                             Err(e) => {
-                                eprintln!("  [FAIL] {}: {e}", rel.display());
+                                if opts.as_ai {
+                                    if let Ok(mut rows) = ai_rows.lock() {
+                                        rows.push(BatchAiRow {
+                                            file: rel_display,
+                                            status: "FAIL",
+                                            ext: ext_det,
+                                            pages: proc_pages,
+                                            words: doc_words,
+                                            ms: dt,
+                                            detail: e,
+                                        });
+                                    }
+                                } else {
+                                    eprintln!("  [FAIL] {}: {e}", rel.display());
+                                }
                                 failed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
                         };
                         if let Err(e) = std::fs::write(&dest, payload) {
-                            eprintln!("  [FAIL] {}: write error: {e}", rel.display());
+                            if opts.as_ai {
+                                if let Ok(mut rows) = ai_rows.lock() {
+                                    rows.push(BatchAiRow {
+                                        file: rel_display,
+                                        status: "FAIL",
+                                        ext: ext_det,
+                                        pages: proc_pages,
+                                        words: doc_words,
+                                        ms: dt,
+                                        detail: format!("write error: {e}"),
+                                    });
+                                }
+                            } else {
+                                eprintln!("  [FAIL] {}: write error: {e}", rel.display());
+                            }
                             failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -273,15 +367,65 @@ fn run_batch_convert_dir(
                             let _ = std::fs::write(&hash_path, &sha);
                         }
                         converted.fetch_add(1, Ordering::Relaxed);
+                        if opts.as_ai {
+                            if let Ok(mut rows) = ai_rows.lock() {
+                                rows.push(BatchAiRow {
+                                    file: rel_display,
+                                    status: "OK",
+                                    ext: ext_det,
+                                    pages: proc_pages,
+                                    words: doc_words,
+                                    ms: dt,
+                                    detail: String::new(),
+                                });
+                            }
+                        }
                     }
                     Err(e) => {
+                        let dt = t0.elapsed().as_millis() as u64;
                         if e.status == axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
                             && !opts.strict
                         {
                             unsupported.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("  [SKIP] {} ({})", rel.display(), e.detail);
+                            if opts.as_ai {
+                                if let Ok(mut rows) = ai_rows.lock() {
+                                    rows.push(BatchAiRow {
+                                        file: rel_display,
+                                        status: "SKIP",
+                                        ext: path
+                                            .extension()
+                                            .and_then(|s| s.to_str())
+                                            .map(|ext| format!(".{ext}"))
+                                            .unwrap_or_default(),
+                                        pages: 0,
+                                        words: 0,
+                                        ms: dt,
+                                        detail: e.detail,
+                                    });
+                                }
+                            } else {
+                                eprintln!("  [SKIP] {} ({})", rel.display(), e.detail);
+                            }
                         } else {
-                            eprintln!("  [FAIL] {}: {}", rel.display(), e.detail);
+                            if opts.as_ai {
+                                if let Ok(mut rows) = ai_rows.lock() {
+                                    rows.push(BatchAiRow {
+                                        file: rel_display,
+                                        status: "FAIL",
+                                        ext: path
+                                            .extension()
+                                            .and_then(|s| s.to_str())
+                                            .map(|ext| format!(".{ext}"))
+                                            .unwrap_or_default(),
+                                        pages: 0,
+                                        words: 0,
+                                        ms: dt,
+                                        detail: e.detail,
+                                    });
+                                }
+                            } else {
+                                eprintln!("  [FAIL] {}: {}", rel.display(), e.detail);
+                            }
                             failed.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -294,10 +438,31 @@ fn run_batch_convert_dir(
     let s = skipped.load(Ordering::Relaxed);
     let u = unsupported.load(Ordering::Relaxed);
     let f = failed.load(Ordering::Relaxed);
-    eprintln!(
-        "Batch complete ({jobs} workers): {c} converted, {s} cached, {u} unsupported skipped, {f} failed in {} ms",
-        batch_start.elapsed().as_millis()
-    );
+    let elapsed_ms = batch_start.elapsed().as_millis() as u64;
+    if opts.as_ai {
+        let mut rows = ai_rows.into_inner().unwrap_or_default();
+        rows.sort_by(|a, b| a.file.cmp(&b.file));
+        print!(
+            "{}",
+            render_convert_batch_ai(
+                &src_dir.display().to_string(),
+                &out_dir.display().to_string(),
+                jobs,
+                c,
+                s,
+                u,
+                f,
+                elapsed_ms,
+                &rows,
+                opts.top,
+            )
+        );
+    } else {
+        eprintln!(
+            "Batch complete ({jobs} workers): {c} converted, {s} cached, {u} unsupported skipped, {f} failed in {} ms",
+            elapsed_ms
+        );
+    }
     if f > 0 {
         Err(format!("{f} file(s) failed in batch conversion"))
     } else {

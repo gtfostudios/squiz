@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::ai_render::{render_init_ai, render_status_ai};
 use crate::config::render_commented_toml;
 
 #[derive(Debug, Parser)]
@@ -26,6 +27,10 @@ pub struct Cli {
     /// Optional path to a `squiz.toml` configuration file
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
+
+    /// Emit token-lean AI-compact output (`@squiz` header + schema-once TSV tables, zero ANSI)
+    #[arg(long, global = true)]
+    pub ai: bool,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -92,6 +97,9 @@ pub enum Commands {
         /// Fail batch directory conversion if any unsupported file format is encountered
         #[arg(long)]
         strict: bool,
+        /// Maximum rows per table in `--ai` mode (default: 25; `0` = all)
+        #[arg(long)]
+        top: Option<usize>,
         /// Override shared library directory
         #[arg(long)]
         lib_dir: Option<PathBuf>,
@@ -140,6 +148,9 @@ pub enum Commands {
         /// Directory containing optional local user test documents (gitignored by default)
         #[arg(long, default_value = "local-tests")]
         dir: PathBuf,
+        /// Maximum rows per table in `--ai` mode (default: 25; `0` = all)
+        #[arg(long)]
+        top: Option<usize>,
         /// Override shared library directory
         #[arg(long)]
         lib_dir: Option<PathBuf>,
@@ -172,7 +183,7 @@ pub enum Commands {
     },
 }
 
-pub fn run_init(output: &Path, force: bool) -> Result<(), String> {
+pub fn run_init(output: &Path, force: bool, as_ai: bool) -> Result<(), String> {
     if output.exists() && !force {
         return Err(format!(
             "{} already exists (pass --force to overwrite).",
@@ -185,13 +196,22 @@ pub fn run_init(output: &Path, force: bool) -> Result<(), String> {
                 .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
         }
     }
-    std::fs::write(output, render_commented_toml())
+    let rendered = render_commented_toml();
+    let bytes = rendered.len();
+    std::fs::write(output, rendered)
         .map_err(|e| format!("Failed writing {}: {e}", output.display()))?;
-    println!("Wrote commented config to {}", output.display());
+    if as_ai {
+        print!("{}", render_init_ai(&output.display().to_string(), bytes));
+    } else {
+        println!("Wrote commented config to {}", output.display());
+    }
     Ok(())
 }
 
-pub async fn run_status(base_url: &str, as_json: bool) -> Result<(), String> {
+pub async fn run_status(base_url: &str, as_json: bool, as_ai: bool) -> Result<(), String> {
+    if as_json && as_ai {
+        return Err("--ai and --json cannot be combined (pass either --ai or --json)".to_string());
+    }
     let base = base_url.trim_end_matches('/');
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -219,6 +239,10 @@ pub async fn run_status(base_url: &str, as_json: bool) -> Result<(), String> {
 
     let v: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from daemon: {e}"))?;
+    if as_ai {
+        print!("{}", render_status_ai(&v));
+        return Ok(());
+    }
     println!(
         "Status       : {}",
         v["status"].as_str().unwrap_or("unknown")

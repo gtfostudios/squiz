@@ -8,6 +8,7 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::ai_render::{render_setup_ai, SetupArtifactAiRow};
 use crate::sha256_hex;
 
 pub const ORT_VERSION: &str = "1.31.1";
@@ -247,6 +248,7 @@ pub fn verify_sha256(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_setup(
     base_dir: &Path,
     lang: &str,
@@ -255,20 +257,65 @@ pub async fn run_setup(
     dry_run: bool,
     force: bool,
     allow_unverified: bool,
+    as_ai: bool,
 ) -> Result<(), String> {
     let plan = build_setup_plan(std::env::consts::ARCH, lang)?;
     let lib_dir = base_dir.join("lib");
     let models_dir = base_dir.join("models");
 
-    println!(
-        "squiz setup (arch={}, lang={}, pdfium={PDFIUM_VERSION})",
-        std::env::consts::ARCH,
-        lang
-    );
-    println!("  lib_dir   : {}", lib_dir.display());
-    println!("  models_dir: {}", models_dir.display());
-
     if dry_run {
+        if as_ai {
+            let mut rows = Vec::new();
+            if !skip_libs {
+                rows.push(SetupArtifactAiRow {
+                    kind: "lib",
+                    name: plan.ort.name.to_string(),
+                    sha256_pinned: plan.ort.sha256.is_some(),
+                    status: "planned",
+                    url: plan.ort.url.clone(),
+                });
+                rows.push(SetupArtifactAiRow {
+                    kind: "lib",
+                    name: plan.pdfium.name.to_string(),
+                    sha256_pinned: plan.pdfium.sha256.is_some(),
+                    status: "planned",
+                    url: plan.pdfium.url.clone(),
+                });
+            }
+            if !skip_models {
+                for spec in &plan.model_downloads {
+                    rows.push(SetupArtifactAiRow {
+                        kind: "model",
+                        name: spec.name.to_string(),
+                        sha256_pinned: spec.sha256.is_some(),
+                        status: "planned",
+                        url: spec.url.clone(),
+                    });
+                }
+            }
+            print!(
+                "{}",
+                render_setup_ai(
+                    true,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    lang,
+                    &base_dir.display().to_string(),
+                    ORT_VERSION,
+                    PDFIUM_VERSION,
+                    &rows,
+                )
+            );
+            return Ok(());
+        }
+
+        println!(
+            "squiz setup (arch={}, lang={}, pdfium={PDFIUM_VERSION})",
+            std::env::consts::ARCH,
+            lang
+        );
+        println!("  lib_dir   : {}", lib_dir.display());
+        println!("  models_dir: {}", models_dir.display());
         println!("\n[DRY RUN] Planned downloads:");
         if !skip_libs {
             println!("  - ONNX Runtime -> {}", plan.ort.url);
@@ -287,6 +334,16 @@ pub async fn run_setup(
         return Ok(());
     }
 
+    if !as_ai {
+        println!(
+            "squiz setup (arch={}, lang={}, pdfium={PDFIUM_VERSION})",
+            std::env::consts::ARCH,
+            lang
+        );
+        println!("  lib_dir   : {}", lib_dir.display());
+        println!("  models_dir: {}", models_dir.display());
+    }
+
     if !skip_libs {
         std::fs::create_dir_all(&lib_dir)
             .map_err(|e| format!("Failed creating {}: {e}", lib_dir.display()))?;
@@ -302,10 +359,14 @@ pub async fn run_setup(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
+    let mut ai_rows = Vec::new();
+
     if !skip_libs {
         let ort_dest = lib_dir.join(plan.ort.name);
         if force || !ort_dest.exists() {
-            println!("Downloading ONNX Runtime v{ORT_VERSION}...");
+            if !as_ai {
+                println!("Downloading ONNX Runtime v{ORT_VERSION}...");
+            }
             let bytes = download_bytes(&client, &plan.ort.url).await?;
             verify_sha256(plan.ort.name, &bytes, plan.ort.sha256, allow_unverified)?;
             extract_lib_from_archive(
@@ -315,17 +376,37 @@ pub async fn run_setup(
                 &lib_dir,
                 plan.ort.name,
             )?;
-            println!("  Installed {} (SHA-256 verified)", ort_dest.display());
+            if !as_ai {
+                println!("  Installed {} (SHA-256 verified)", ort_dest.display());
+            }
+            ai_rows.push(SetupArtifactAiRow {
+                kind: "lib",
+                name: plan.ort.name.to_string(),
+                sha256_pinned: plan.ort.sha256.is_some(),
+                status: "installed",
+                url: plan.ort.url.clone(),
+            });
         } else {
-            println!(
-                "  Skipping ONNX Runtime (already present at {})",
-                ort_dest.display()
-            );
+            if !as_ai {
+                println!(
+                    "  Skipping ONNX Runtime (already present at {})",
+                    ort_dest.display()
+                );
+            }
+            ai_rows.push(SetupArtifactAiRow {
+                kind: "lib",
+                name: plan.ort.name.to_string(),
+                sha256_pinned: plan.ort.sha256.is_some(),
+                status: "present",
+                url: plan.ort.url.clone(),
+            });
         }
 
         let pdfium_dest = lib_dir.join(plan.pdfium.name);
         if force || !pdfium_dest.exists() {
-            println!("Downloading PDFium ({PDFIUM_VERSION})...");
+            if !as_ai {
+                println!("Downloading PDFium ({PDFIUM_VERSION})...");
+            }
             let bytes = download_bytes(&client, &plan.pdfium.url).await?;
             verify_sha256(
                 plan.pdfium.name,
@@ -340,12 +421,30 @@ pub async fn run_setup(
                 &lib_dir,
                 plan.pdfium.name,
             )?;
-            println!("  Installed {} (SHA-256 verified)", pdfium_dest.display());
+            if !as_ai {
+                println!("  Installed {} (SHA-256 verified)", pdfium_dest.display());
+            }
+            ai_rows.push(SetupArtifactAiRow {
+                kind: "lib",
+                name: plan.pdfium.name.to_string(),
+                sha256_pinned: plan.pdfium.sha256.is_some(),
+                status: "installed",
+                url: plan.pdfium.url.clone(),
+            });
         } else {
-            println!(
-                "  Skipping PDFium (already present at {})",
-                pdfium_dest.display()
-            );
+            if !as_ai {
+                println!(
+                    "  Skipping PDFium (already present at {})",
+                    pdfium_dest.display()
+                );
+            }
+            ai_rows.push(SetupArtifactAiRow {
+                kind: "lib",
+                name: plan.pdfium.name.to_string(),
+                sha256_pinned: plan.pdfium.sha256.is_some(),
+                status: "present",
+                url: plan.pdfium.url.clone(),
+            });
         }
     }
 
@@ -353,10 +452,21 @@ pub async fn run_setup(
         for spec in &plan.model_downloads {
             let dest = models_dir.join(spec.name);
             if !force && dest.exists() {
-                println!("  Skipping {} (already present)", spec.name);
+                if !as_ai {
+                    println!("  Skipping {} (already present)", spec.name);
+                }
+                ai_rows.push(SetupArtifactAiRow {
+                    kind: "model",
+                    name: spec.name.to_string(),
+                    sha256_pinned: spec.sha256.is_some(),
+                    status: "present",
+                    url: spec.url.clone(),
+                });
                 continue;
             }
-            println!("Downloading {}...", spec.name);
+            if !as_ai {
+                println!("Downloading {}...", spec.name);
+            }
             let bytes = download_bytes(&client, &spec.url).await?;
             verify_sha256(spec.name, &bytes, spec.sha256, allow_unverified)?;
             if spec.name == "dict.txt" && plan.extract_dict_from_yml {
@@ -364,27 +474,54 @@ pub async fn run_setup(
                     .map_err(|e| format!("Invalid UTF-8 in inference.yml: {e}"))?;
                 let dict_text = extract_paddle_yml_dict(yml)?;
                 atomic_write(&dest, dict_text.as_bytes())?;
-                println!(
-                    "  Installed {} ({} tokens extracted from inference.yml)",
-                    dest.display(),
-                    dict_text.lines().count()
-                );
+                if !as_ai {
+                    println!(
+                        "  Installed {} ({} tokens extracted from inference.yml)",
+                        dest.display(),
+                        dict_text.lines().count()
+                    );
+                }
             } else {
                 atomic_write(&dest, &bytes)?;
-                println!(
-                    "  Installed {} ({:.2} MiB)",
-                    dest.display(),
-                    bytes.len() as f64 / 1_048_576.0
-                );
+                if !as_ai {
+                    println!(
+                        "  Installed {} ({:.2} MiB)",
+                        dest.display(),
+                        bytes.len() as f64 / 1_048_576.0
+                    );
+                }
             }
+            ai_rows.push(SetupArtifactAiRow {
+                kind: "model",
+                name: spec.name.to_string(),
+                sha256_pinned: spec.sha256.is_some(),
+                status: "installed",
+                url: spec.url.clone(),
+            });
         }
     }
 
-    println!(
-        "\nSetup complete! Test with: squiz selftest --lib-dir {} --models-dir {}",
-        lib_dir.display(),
-        models_dir.display()
-    );
+    if as_ai {
+        print!(
+            "{}",
+            render_setup_ai(
+                false,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                lang,
+                &base_dir.display().to_string(),
+                ORT_VERSION,
+                PDFIUM_VERSION,
+                &ai_rows,
+            )
+        );
+    } else {
+        println!(
+            "\nSetup complete! Test with: squiz selftest --lib-dir {} --models-dir {}",
+            lib_dir.display(),
+            models_dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -599,15 +736,20 @@ mod tests {
             );
         }
 
-        let arm_cyr = build_setup_plan_for_os("linux", "aarch64", "cyrillic").expect("arm cyrillic");
+        let arm_cyr =
+            build_setup_plan_for_os("linux", "aarch64", "cyrillic").expect("arm cyrillic");
         assert!(arm_cyr.ort.url.contains("linux-aarch64"));
         assert!(arm_cyr.pdfium.url.contains("linux-arm64"));
         assert!(arm_cyr.model_downloads[1].url.contains("/eslav/rec.onnx"));
 
         let v6 = build_setup_plan_for_os("linux", "x86_64", "v6").expect("v6 plan");
         assert!(v6.extract_dict_from_yml);
-        assert!(v6.model_downloads[0].url.contains("PP-OCRv6_small_det_onnx"));
-        assert!(v6.model_downloads[1].url.contains("PP-OCRv6_small_rec_onnx"));
+        assert!(v6.model_downloads[0]
+            .url
+            .contains("PP-OCRv6_small_det_onnx"));
+        assert!(v6.model_downloads[1]
+            .url
+            .contains("PP-OCRv6_small_rec_onnx"));
 
         let win = build_setup_plan_for_os("windows", "x86_64", "en").expect("win x64 plan");
         assert_eq!(win.ort.name, "onnxruntime.dll");

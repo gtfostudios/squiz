@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai_render;
 pub mod cli;
 pub mod config;
 #[allow(dead_code)]
@@ -29,7 +30,7 @@ use crate::pages::{
 };
 use crate::pdf::PdfEngine;
 use crate::types::{
-    DocumentOutput, ConvertMetadata, ConvertMode, ConvertResponse, SquizError, PageResult,
+    ConvertMetadata, ConvertMode, ConvertResponse, DocumentOutput, PageResult, SquizError,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

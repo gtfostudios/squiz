@@ -5,6 +5,7 @@
 | Flag | Description |
 | :--- | :--- |
 | `--config <PATH>` | Path to a `squiz.toml` config file (auto-discovers `./squiz.toml` and `/etc/squiz/config.toml` when omitted) |
+| `--ai` | Emit agent-compact `@squiz` header + schema-once TSV tables (zero ANSI, single-line `!err squiz:` on stderr) |
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
 
@@ -29,6 +30,7 @@ Convert a local PDF, image, Office document, e-book, HTML file, or plain text fi
 | `--incremental` | `false` | Skip unchanged files in batch mode using SHA-256 sidecar hashes |
 | `-j, --jobs <N>` | `min(CPUs, 4)` | Worker thread count for batch directory conversion |
 | `--strict` | `false` | Fail batch directory conversion if any unsupported file format is encountered (otherwise skipped) |
+| `--top <N>` | `25` (`--ai`) | Maximum rows per table in `--ai` mode (`0` shows all rows) |
 | `--lib-dir <DIR>` | config | Override shared library directory (`libonnxruntime.so`, `libpdfium.so`) |
 | `--models-dir <DIR>` | config | Override ONNX models directory |
 
@@ -81,6 +83,7 @@ Run built-in deterministic synthetic fixtures (HTML, CSV, plain text) plus any u
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--dir <DIR>` | `local-tests` | Optional local folder containing private test documents |
+| `--top <N>` | `25` (`--ai`) | Maximum rows per table in `--ai` mode (`0` shows all rows) |
 | `--lib-dir <DIR>` | config | Override shared library directory |
 | `--models-dir <DIR>` | config | Override ONNX models directory |
 
