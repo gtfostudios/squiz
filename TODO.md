@@ -1,15 +1,11 @@
 # Roadmap & TODO
 
-`squiz` is pre-1.0 (`v0.4.5`). Core PDF (single/multi-column + native GFM tables), rotated-quad image OCR, Office/Email/Archive, HTML, parallel batch CLI, pinned setup downloads, loopback HTTP daemon, and confined async stdio MCP workflows are working and tested.
+`squiz` is pre-1.0 (`v0.4.7+`). Core PDF (single/multi-column + table-first GFM recovery), rotated-quad image OCR (PP-OCRv4/v5 and unified 50-language PP-OCRv6), Office/ODF tables/Email/Archive, HTML, parallel batch CLI, SHA-256 pinned Linux and Windows `setup` downloads, optional CUDA/OpenVINO/XNNPACK/DirectML execution providers, loopback HTTP daemon, and confined async stdio MCP workflows are working and tested.
 
 ## Planned
 
-- **Table-first layout guard before XY-Cut:** Detect multi-column aligned PDF tables before splitting vertical whitespace gutters so wide-gutter tables emit GFM without needing `--single-column`.
-- **Optional GPU execution providers:** Compile-time feature flags for CUDA / CoreML / DirectML via `ort` for desktop workstations.
-- **macOS and Windows `setup` targets:** Automated `libonnxruntime` and `pdfium` archive URLs for `macos-aarch64`, `macos-x86_64`, and `windows-x64`.
-- **SHA-256 digests for non-English language packs:** Pin checksums for `latin`, `cjk`, `cyrillic`, and `arabic` model files so `--allow-unverified` is no longer needed for them.
-- **PP-OCRv6 unified multilingual pack:** Add `--lang v6` once stable ONNX mirrors settle.
-- **Richer ODF fidelity:** ODT table rendering.
+- **macOS CoreML execution provider:** Compile-time feature flag for CoreML via `ort` on Apple Silicon and Intel Macs.
+- **macOS `setup` targets:** Automated `libonnxruntime` and `pdfium` archive URLs and SHA-256 digests for `macos-aarch64` and `macos-x86_64`.
 
 ## Intentionally Out of Scope
 

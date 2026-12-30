@@ -22,7 +22,12 @@ use image::RgbImage;
 use ort::environment::{Environment, GlobalThreadPoolOptions};
 #[cfg(feature = "cuda")]
 use ort::ep::ArenaExtendStrategy;
-#[cfg(any(feature = "cuda", feature = "openvino", feature = "xnnpack"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "openvino",
+    feature = "xnnpack",
+    all(feature = "directml", target_os = "windows")
+))]
 use ort::ep::ExecutionProvider;
 use ort::ep;
 use ort::session::builder::GraphOptimizationLevel;
@@ -68,6 +73,8 @@ pub enum ExecutionProviderChoice {
     Xnnpack,
     /// Prefer Intel OpenVINO execution provider (falls back to CPU if unavailable).
     OpenVino,
+    /// Prefer Windows DirectML execution provider (falls back to CPU if unavailable).
+    DirectMl,
 }
 
 impl ExecutionProviderChoice {
@@ -78,8 +85,9 @@ impl ExecutionProviderChoice {
             "cuda" | "gpu" => Ok(Self::Cuda),
             "xnnpack" => Ok(Self::Xnnpack),
             "openvino" | "ov" => Ok(Self::OpenVino),
+            "directml" | "dml" => Ok(Self::DirectMl),
             other => Err(format!(
-                "Invalid execution_provider '{other}': expected one of auto, cpu, cuda, xnnpack, openvino"
+                "Invalid execution_provider '{other}': expected one of auto, cpu, cuda, xnnpack, openvino, directml"
             )),
         }
     }
@@ -91,6 +99,7 @@ impl ExecutionProviderChoice {
             Self::Cuda => "cuda",
             Self::Xnnpack => "xnnpack",
             Self::OpenVino => "openvino",
+            Self::DirectMl => "directml",
         }
     }
 }
@@ -503,10 +512,18 @@ fn preview_ep_label(cfg: &SquizOcrConfig) -> &'static str {
         }
         ExecutionProviderChoice::Xnnpack => "XNNPACK (lazy)",
         ExecutionProviderChoice::OpenVino => "OpenVINO (lazy)",
+        ExecutionProviderChoice::DirectMl => {
+            if gpu.directml_available {
+                "DirectML (lazy)"
+            } else {
+                "CPU (DirectML requested, unavailable on host)"
+            }
+        }
         ExecutionProviderChoice::Auto => {
             let decision = route_ocr_workload(cfg);
             match decision.backend {
                 ExecutionBackend::GpuCompute if gpu.nvidia_or_dxg => "CUDA (auto, lazy)",
+                ExecutionBackend::GpuCompute if gpu.directml_available => "DirectML (auto, lazy)",
                 ExecutionBackend::GpuCompute if gpu.drm_render_node => "OpenVINO (auto, lazy)",
                 _ => "CPU SIMD (auto)",
             }
@@ -520,7 +537,7 @@ fn route_ocr_workload(cfg: &SquizOcrConfig) -> squiz_hw::RouteDecision {
     let frames = cfg.expected_frames.max(1);
     let side = u64::from(cfg.det_limit_side.max(640));
     let pixels_per_frame = side.saturating_mul(side);
-    // PP-OCRv4 DBNet + PP-OCRv5 Rec executes ~2.5-6 GFLOPs per page; persistent daemons
+    // PP-OCRv4 DBNet + PP-OCRv5/v6 Rec executes ~2.5-6 GFLOPs per page; persistent daemons
     // amortize driver init across requests so we give them high op count when GPU is present.
     let estimated_ops = match cfg.lifecycle {
         LifecycleMode::PersistentDaemon => 2_500_000_000u64,
@@ -536,8 +553,23 @@ fn route_ocr_workload(cfg: &SquizOcrConfig) -> squiz_hw::RouteDecision {
         estimated_ops,
         transfer_bytes: pixels_per_frame.saturating_mul(3),
         lifecycle: cfg.lifecycle,
-        gpu_backend_compiled: cfg!(any(feature = "cuda", feature = "openvino")),
+        gpu_backend_compiled: cfg!(any(
+            feature = "cuda",
+            feature = "openvino",
+            all(feature = "directml", target_os = "windows")
+        )),
     })
+}
+
+fn try_build_directml_ep(dml_available: bool) -> Option<ep::ExecutionProviderDispatch> {
+    #[cfg(all(feature = "directml", target_os = "windows"))]
+    {
+        if dml_available && ep::DirectML::is_available().unwrap_or(false) {
+            return Some(ep::DirectML::default().build());
+        }
+    }
+    let _ = dml_available;
+    None
 }
 
 fn try_build_cuda_ep(gpu_available: bool) -> Option<ep::ExecutionProviderDispatch> {
@@ -592,64 +624,82 @@ fn build_session(
     let gpu = probe_gpu_availability();
 
     // Decide execution provider list obeying the Headless GPU Cold-Start Crossover Law
-    let (providers, ep_label, use_xnnpack_threads) = match cfg.execution_provider {
-        ExecutionProviderChoice::Cpu => (vec![cpu_ep], "CPU", false),
-        ExecutionProviderChoice::Cuda => {
-            if let Some(cuda_ep) = try_build_cuda_ep(gpu.nvidia_or_dxg) {
-                (vec![cuda_ep, cpu_ep], "CUDA", false)
-            } else {
-                eprintln!(
-                    "[squiz] CUDA EP unavailable (build with `--features gpu` and GPU libonnxruntime.so); falling back to CPU"
-                );
-                (vec![cpu_ep], "CPU (CUDA fallback)", false)
-            }
-        }
-        ExecutionProviderChoice::Xnnpack => {
-            if let Some(xnn) = try_build_xnnpack_ep(cfg.threads) {
-                (vec![xnn, cpu_ep], "XNNPACK", true)
-            } else {
-                (vec![cpu_ep], "CPU (XNNPACK fallback)", false)
-            }
-        }
-        ExecutionProviderChoice::OpenVino => {
-            if let Some(ov) = try_build_openvino_ep(cfg.threads) {
-                (vec![ov, cpu_ep], "OpenVINO", false)
-            } else {
-                (vec![cpu_ep], "CPU (OpenVINO fallback)", false)
-            }
-        }
-        ExecutionProviderChoice::Auto => {
-            let decision = route_ocr_workload(cfg);
-            match decision.backend {
-                ExecutionBackend::GpuCompute if gpu.nvidia_or_dxg => {
-                    if let Some(cuda_ep) = try_build_cuda_ep(true) {
-                        (vec![cuda_ep, cpu_ep], "CUDA", false)
-                    } else {
-                        (vec![cpu_ep], "CPU", false)
-                    }
+    let (providers, ep_label, use_xnnpack_threads, require_sequential_exec) =
+        match cfg.execution_provider {
+            ExecutionProviderChoice::Cpu => (vec![cpu_ep], "CPU", false, false),
+            ExecutionProviderChoice::Cuda => {
+                if let Some(cuda_ep) = try_build_cuda_ep(gpu.nvidia_or_dxg) {
+                    (vec![cuda_ep, cpu_ep], "CUDA", false, false)
+                } else {
+                    eprintln!(
+                        "[squiz] CUDA EP unavailable (build with `--features gpu` and GPU ONNX Runtime library); falling back to CPU"
+                    );
+                    (vec![cpu_ep], "CPU (CUDA fallback)", false, false)
                 }
-                ExecutionBackend::GpuCompute if gpu.drm_render_node => {
-                    if let Some(ov) = try_build_openvino_ep(cfg.threads) {
-                        (vec![ov, cpu_ep], "OpenVINO", false)
-                    } else {
-                        (vec![cpu_ep], "CPU", false)
-                    }
+            }
+            ExecutionProviderChoice::Xnnpack => {
+                if let Some(xnn) = try_build_xnnpack_ep(cfg.threads) {
+                    (vec![xnn, cpu_ep], "XNNPACK", true, false)
+                } else {
+                    (vec![cpu_ep], "CPU (XNNPACK fallback)", false, false)
                 }
-                _ => {
-                    // On ARMv8.2 DotProd (e.g. Cortex-A76), opt into XNNPACK when compiled into libonnxruntime.so
-                    if cpu_caps().neon_dotprod {
-                        if let Some(xnn) = try_build_xnnpack_ep(cfg.threads) {
-                            (vec![xnn, cpu_ep], "XNNPACK", true)
+            }
+            ExecutionProviderChoice::OpenVino => {
+                if let Some(ov) = try_build_openvino_ep(cfg.threads) {
+                    (vec![ov, cpu_ep], "OpenVINO", false, false)
+                } else {
+                    (vec![cpu_ep], "CPU (OpenVINO fallback)", false, false)
+                }
+            }
+            ExecutionProviderChoice::DirectMl => {
+                if let Some(dml) = try_build_directml_ep(gpu.directml_available) {
+                    (vec![dml, cpu_ep], "DirectML", false, true)
+                } else {
+                    eprintln!(
+                        "[squiz] DirectML EP unavailable (requires Windows build with `--features directml` and DirectML onnxruntime.dll); falling back to CPU"
+                    );
+                    (vec![cpu_ep], "CPU (DirectML fallback)", false, false)
+                }
+            }
+            ExecutionProviderChoice::Auto => {
+                let decision = route_ocr_workload(cfg);
+                match decision.backend {
+                    ExecutionBackend::GpuCompute if gpu.nvidia_or_dxg => {
+                        if let Some(cuda_ep) = try_build_cuda_ep(true) {
+                            (vec![cuda_ep, cpu_ep], "CUDA", false, false)
                         } else {
-                            (vec![cpu_ep], "CPU", false)
+                            (vec![cpu_ep], "CPU", false, false)
                         }
-                    } else {
-                        (vec![cpu_ep], "CPU", false)
+                    }
+                    ExecutionBackend::GpuCompute if gpu.directml_available => {
+                        if let Some(dml) = try_build_directml_ep(true) {
+                            (vec![dml, cpu_ep], "DirectML", false, true)
+                        } else {
+                            (vec![cpu_ep], "CPU", false, false)
+                        }
+                    }
+                    ExecutionBackend::GpuCompute if gpu.drm_render_node => {
+                        if let Some(ov) = try_build_openvino_ep(cfg.threads) {
+                            (vec![ov, cpu_ep], "OpenVINO", false, false)
+                        } else {
+                            (vec![cpu_ep], "CPU", false, false)
+                        }
+                    }
+                    _ => {
+                        // On ARMv8.2 DotProd (e.g. Cortex-A76), opt into XNNPACK when compiled into libonnxruntime.so
+                        if cpu_caps().neon_dotprod {
+                            if let Some(xnn) = try_build_xnnpack_ep(cfg.threads) {
+                                (vec![xnn, cpu_ep], "XNNPACK", true, false)
+                            } else {
+                                (vec![cpu_ep], "CPU", false, false)
+                            }
+                        } else {
+                            (vec![cpu_ep], "CPU", false, false)
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
     // Share the single ONNX global thread pool across det/rec/cls (halves thread count & glibc arenas)
     // and disable CPU memory arena hoarding so variable-shape OCR tensors return to the OS.
@@ -663,6 +713,13 @@ fn build_session(
         .map_err(|e| SquizError::internal(format!("ORT memory_pattern error: {e}")))?
         .with_config_entry("session.set_denormal_as_zero", "1")
         .map_err(|e| SquizError::internal(format!("ORT denormal config error: {e}")))?;
+
+    if require_sequential_exec {
+        // ONNX Runtime DirectML requires sequential execution + disabled memory pattern
+        builder = builder
+            .with_parallel_execution(false)
+            .map_err(|e| SquizError::internal(format!("ORT parallel_execution error: {e}")))?;
+    }
 
     if use_xnnpack_threads {
         // Avoid threadpool contention when XNNPACK owns its own intra-op threadpool
@@ -679,6 +736,15 @@ fn build_session(
     Ok((session, ep_label))
 }
 
+/// Resolve the first ONNX graph input tensor name (defaults to `"x"` for PP-OCR models).
+pub(crate) fn first_input_name(session: &Session) -> String {
+    session
+        .inputs()
+        .first()
+        .map(|outlet| outlet.name().to_string())
+        .unwrap_or_else(|| "x".to_string())
+}
+
 fn resolve_model_file(dir: &Path, int8_name: &str, fp32_name: &str, prefer_int8: bool) -> PathBuf {
     if prefer_int8 {
         let q = dir.join(int8_name);
@@ -690,6 +756,12 @@ fn resolve_model_file(dir: &Path, int8_name: &str, fp32_name: &str, prefer_int8:
 }
 
 fn resolve_ort_lib(lib_dir: &Path) -> Result<PathBuf, SquizError> {
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        lib_dir.join("onnxruntime.dll"),
+        PathBuf::from("onnxruntime.dll"),
+    ];
+    #[cfg(not(target_os = "windows"))]
     let candidates = [
         lib_dir.join("libonnxruntime.so"),
         lib_dir.join("libonnxruntime.so.1"),
@@ -701,7 +773,7 @@ fn resolve_ort_lib(lib_dir: &Path) -> Result<PathBuf, SquizError> {
         }
     }
     Err(SquizError::internal(format!(
-        "libonnxruntime.so not found in {}",
+        "ONNX Runtime shared library not found in {}",
         lib_dir.display()
     )))
 }

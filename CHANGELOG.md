@@ -6,8 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Table-first layout guard before XY-Cut (`src/layout.rs`):** Detects row-aligned wide-gutter PDF tables before splitting vertical whitespace gutters so 2- and 3+ column tables render as GFM automatically without needing `--single-column`, while preserving multi-column prose reading order.
+- **ODT table & list rendering (`src/office.rs`):** Added OpenDocument Text (`<table:table>`, `<table:table-row>`, `<table:table-cell>`) GFM table recovery with bounded LibreOffice `number-columns-repeated` / `number-rows-repeated` trailing-filler guards, plus `<text:list-item>` and inline whitespace (`<text:s>`, `<text:tab>`, `<text:line-break>`) handling.
+- **PP-OCRv6 unified 50-language pack (`--lang v6`, `src/cli/setup.rs`, `src/ocr_engine/`):** Added SHA-256 pinned downloads for official `PaddlePaddle/PP-OCRv6_small_det_onnx` and `PaddlePaddle/PP-OCRv6_small_rec_onnx` weights, automatic `character_dict` extraction from pinned `inference.yml` into `dict.txt`, and dynamic ONNX first-input-name resolution instead of hardcoded `"x"`.
+- **Windows `x86_64` `setup` & DirectML execution provider (`Cargo.toml`, `src/cli/setup.rs`, `src/ocr_engine/mod.rs`, `crates/squiz-hw/src/router.rs`):** Added pinned `windows/x86_64` `setup` support (`onnxruntime-win-x64-1.31.1.zip` extracted via `sqwsh`'s bomb-capped ZIP reader and `pdfium-win-x64.tgz`), `onnxruntime.dll` resolution on Windows, and opt-in `--features directml` / `execution_provider = "directml"` with mandatory sequential execution and CPU fallback.
+
 ### Changed
+- **Pinned SHA-256 digests for all language packs (`src/cli/setup.rs`):** Added compiled SHA-256 digests for `latin`, `cjk`, `cyrillic`, and `arabic` model files so `--allow-unverified` is no longer required for any built-in pack.
 - **Native `squiz` library API & internal OCR naming (`src/types.rs`, `src/ocr_engine/`):** Renamed the public `rlib` types to `squiz`-native identifiers (`SquizOcr`, `SquizOcrConfig`, `SquizError`, `DocumentOutput`) and renamed internal OCR geometry, detection, and orientation helpers and constants (`fit_oriented_bounds`, `expand_oriented_quad`, `extract_text_quads`, `classify_orientation`, `DETECT_*`, `RECOGNIZE_*`, `ORIENT_*`) to keep the codebase's naming self-contained while preserving CLI, config, MCP, and HTTP compatibility.
+
+### Fixed
+- **Cyrillic language pack URL (`src/cli/setup.rs`):** Fixed `--lang cyrillic` to point at `languages/eslav/{rec.onnx,dict.txt}` in `monkt/paddleocr-onnx` (previously 404 on `/languages/cyrillic/`).
 
 ## [0.4.7] - 2026-12-29
 

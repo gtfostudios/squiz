@@ -105,10 +105,10 @@ pub enum Commands {
         /// Target installation base directory (creates `lib/` and `models/` inside)
         #[arg(long, default_value = "/opt/squiz")]
         dir: PathBuf,
-        /// OCR recognition language pack: en (default), latin, cjk, cyrillic, arabic
+        /// OCR recognition language pack: en (default), latin, cjk, cyrillic, arabic, v6 (unified 50-language PP-OCRv6)
         #[arg(long, default_value = "en")]
         lang: String,
-        /// Skip downloading `libonnxruntime.so` and `libpdfium.so`
+        /// Skip downloading ONNX Runtime and PDFium shared libraries
         #[arg(long)]
         skip_libs: bool,
         /// Skip downloading ONNX OCR model weights and dictionary

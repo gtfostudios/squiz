@@ -27,6 +27,8 @@ default = ["xnnpack"]
 gpu = ["cuda", "openvino"]
 cuda = ["ort/cuda"]
 openvino = ["ort/openvino"]
+# Windows DirectML GPU execution provider (enable with `--features directml` on Windows)
+directml = ["ort/directml"]
 xnnpack = ["ort/xnnpack"]
 
 [dependencies]

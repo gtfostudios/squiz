@@ -1,8 +1,9 @@
-//! Runtime downloader for pinned ONNX Runtime, PDFium, and PP-OCRv4/v5 language models
+//! Runtime downloader for pinned ONNX Runtime, PDFium, and PP-OCRv4/v5/v6 language models
 //! with SHA-256 verification before extracting or writing to disk.
 
 use bytes::BytesMut;
 use sqwsh::http::{HttpDecodeLimits, HttpDecoder, HttpEncoding};
+use sqwsh::zip_mem::{read_zip_matching_bounded, ZipMemLimits};
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::Duration;
@@ -11,6 +12,12 @@ use crate::sha256_hex;
 
 pub const ORT_VERSION: &str = "1.31.1";
 pub const PDFIUM_VERSION: &str = "chromium/8230";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Tgz,
+    Zip,
+}
 
 #[derive(Debug, Clone)]
 pub struct DownloadSpec {
@@ -22,74 +29,157 @@ pub struct DownloadSpec {
 #[derive(Debug, Clone)]
 pub struct SetupPlan {
     pub ort: DownloadSpec,
+    pub ort_archive: ArchiveFormat,
+    pub ort_entry_prefix: &'static str,
     pub pdfium: DownloadSpec,
+    pub pdfium_archive: ArchiveFormat,
+    pub pdfium_entry_prefix: &'static str,
     pub model_downloads: Vec<DownloadSpec>,
+    /// True when the `dict.txt` download points at a PaddleOCR `inference.yml` whose
+    /// `character_dict:` list must be extracted into newline-delimited `dict.txt`.
+    pub extract_dict_from_yml: bool,
 }
 
 pub fn build_setup_plan(arch: &str, lang: &str) -> Result<SetupPlan, String> {
-    let (ort_arch, ort_sha, pdfium_arch, pdfium_sha) = match arch {
-        "x86_64" => (
-            "x64",
+    build_setup_plan_for_os(std::env::consts::OS, arch, lang)
+}
+
+pub fn build_setup_plan_for_os(os: &str, arch: &str, lang: &str) -> Result<SetupPlan, String> {
+    let (
+        ort_name,
+        ort_url,
+        ort_sha,
+        ort_archive,
+        ort_entry_prefix,
+        pdfium_name,
+        pdfium_url,
+        pdfium_sha,
+        pdfium_archive,
+        pdfium_entry_prefix,
+    ) = match (os, arch) {
+        ("linux", "x86_64") => (
+            "libonnxruntime.so",
+            format!(
+                "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-linux-x64-{ORT_VERSION}.tgz"
+            ),
             "c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9",
-            "x64",
+            ArchiveFormat::Tgz,
+            "libonnxruntime.so.",
+            "libpdfium.so",
+            format!(
+                "https://github.com/bblanchon/pdfium-binaries/releases/download/{PDFIUM_VERSION}/pdfium-linux-x64.tgz"
+            ),
             "c6574db9540041abed514ec5ab51a764a281b9c36bee764b81397ac39ead63a8",
+            ArchiveFormat::Tgz,
+            "libpdfium.so",
         ),
-        "aarch64" => (
-            "aarch64",
+        ("linux", "aarch64") => (
+            "libonnxruntime.so",
+            format!(
+                "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-linux-aarch64-{ORT_VERSION}.tgz"
+            ),
             "5317505e2da99be65f8e2775ba3c2afd6d2961fd78aba1bd8f56159f48820c78",
-            "arm64",
+            ArchiveFormat::Tgz,
+            "libonnxruntime.so.",
+            "libpdfium.so",
+            format!(
+                "https://github.com/bblanchon/pdfium-binaries/releases/download/{PDFIUM_VERSION}/pdfium-linux-arm64.tgz"
+            ),
             "2aa7b6864f8640a3d529ccbb9658c57c43a95eb311e0e6eafcf663dd44ae5842",
+            ArchiveFormat::Tgz,
+            "libpdfium.so",
         ),
-        other => {
+        ("windows", "x86_64") => (
+            "onnxruntime.dll",
+            format!(
+                "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-win-x64-{ORT_VERSION}.zip"
+            ),
+            "5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c",
+            ArchiveFormat::Zip,
+            "onnxruntime.dll",
+            "pdfium.dll",
+            format!(
+                "https://github.com/bblanchon/pdfium-binaries/releases/download/{PDFIUM_VERSION}/pdfium-win-x64.tgz"
+            ),
+            "87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa",
+            ArchiveFormat::Tgz,
+            "pdfium.dll",
+        ),
+        (other_os, other_arch) => {
             return Err(format!(
-                "Unsupported CPU architecture '{other}' for automated Linux downloads (supported: x86_64, aarch64)."
+                "Unsupported platform '{other_os}/{other_arch}' for automated setup downloads (supported: linux/x86_64, linux/aarch64, windows/x86_64)."
             ));
         }
     };
 
-    let (rec_url, rec_sha, dict_url, dict_sha) = match lang.trim().to_ascii_lowercase().as_str() {
-        "en" | "english" => (
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx",
-            Some("4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7"),
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt",
-            Some("e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6"),
-        ),
-        "latin" => (
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx",
-            None,
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt",
-            None,
-        ),
-        "cjk" | "ch" | "chinese" => (
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/rec.onnx",
-            None,
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt",
-            None,
-        ),
-        "cyrillic" => (
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/cyrillic/rec.onnx",
-            None,
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/cyrillic/dict.txt",
-            None,
-        ),
-        "arabic" => (
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/arabic/rec.onnx",
-            None,
-            "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/arabic/dict.txt",
-            None,
-        ),
-        other => {
-            return Err(format!(
-                "Unsupported language pack '{other}' (supported: en, latin, cjk, cyrillic, arabic)."
-            ));
-        }
-    };
+    let (det_url, det_sha, rec_url, rec_sha, dict_url, dict_sha, extract_dict_from_yml) =
+        match lang.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" => (
+                "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                Some("d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx",
+                Some("4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt",
+                Some("e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6"),
+                false,
+            ),
+            "latin" => (
+                "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                Some("d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx",
+                Some("614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt",
+                Some("3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"),
+                false,
+            ),
+            "cjk" | "ch" | "chinese" => (
+                "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                Some("d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/rec.onnx",
+                Some("26fa4f47060f58e25962b9af6beaee05c8182b90e026c4ecc6db165d9dfdc38a"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt",
+                Some("d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b"),
+                false,
+            ),
+            "cyrillic" | "eslav" => (
+                "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                Some("d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/eslav/rec.onnx",
+                Some("dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/eslav/dict.txt",
+                Some("3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb"),
+                false,
+            ),
+            "arabic" => (
+                "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                Some("d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/arabic/rec.onnx",
+                Some("7982d371612785238fd99080cff36354deaec84fdc6ff7da9c82af4243fa0c9a"),
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/arabic/dict.txt",
+                Some("637c27c88512c22089bef927b34ada08f748dc132ac70facd68d8202384c2726"),
+                false,
+            ),
+            "v6" | "ppocrv6" | "multilingual" => (
+                "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx",
+                Some("d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e"),
+                "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx",
+                Some("5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634"),
+                "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml",
+                Some("ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"),
+                true,
+            ),
+            other => {
+                return Err(format!(
+                    "Unsupported language pack '{other}' (supported: en, latin, cjk, cyrillic, arabic, v6)."
+                ));
+            }
+        };
 
     let models = vec![
         DownloadSpec {
             name: "det.onnx",
-            url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx".to_string(),
-            sha256: Some("d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"),
+            url: det_url.to_string(),
+            sha256: det_sha,
         },
         DownloadSpec {
             name: "rec.onnx",
@@ -110,20 +200,21 @@ pub fn build_setup_plan(arch: &str, lang: &str) -> Result<SetupPlan, String> {
 
     Ok(SetupPlan {
         ort: DownloadSpec {
-            name: "libonnxruntime.so",
-            url: format!(
-                "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-linux-{ort_arch}-{ORT_VERSION}.tgz"
-            ),
+            name: ort_name,
+            url: ort_url,
             sha256: Some(ort_sha),
         },
+        ort_archive,
+        ort_entry_prefix,
         pdfium: DownloadSpec {
-            name: "libpdfium.so",
-            url: format!(
-                "https://github.com/bblanchon/pdfium-binaries/releases/download/{PDFIUM_VERSION}/pdfium-linux-{pdfium_arch}.tgz"
-            ),
+            name: pdfium_name,
+            url: pdfium_url,
             sha256: Some(pdfium_sha),
         },
+        pdfium_archive,
+        pdfium_entry_prefix,
         model_downloads: models,
+        extract_dict_from_yml,
     })
 }
 
@@ -212,22 +303,28 @@ pub async fn run_setup(
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
     if !skip_libs {
-        let ort_so = lib_dir.join("libonnxruntime.so");
-        if force || !ort_so.exists() {
+        let ort_dest = lib_dir.join(plan.ort.name);
+        if force || !ort_dest.exists() {
             println!("Downloading ONNX Runtime v{ORT_VERSION}...");
             let bytes = download_bytes(&client, &plan.ort.url).await?;
             verify_sha256(plan.ort.name, &bytes, plan.ort.sha256, allow_unverified)?;
-            extract_so_from_tgz(&bytes, "libonnxruntime.so.", &lib_dir, "libonnxruntime.so")?;
-            println!("  Installed {} (SHA-256 verified)", ort_so.display());
+            extract_lib_from_archive(
+                plan.ort_archive,
+                &bytes,
+                plan.ort_entry_prefix,
+                &lib_dir,
+                plan.ort.name,
+            )?;
+            println!("  Installed {} (SHA-256 verified)", ort_dest.display());
         } else {
             println!(
                 "  Skipping ONNX Runtime (already present at {})",
-                ort_so.display()
+                ort_dest.display()
             );
         }
 
-        let pdfium_so = lib_dir.join("libpdfium.so");
-        if force || !pdfium_so.exists() {
+        let pdfium_dest = lib_dir.join(plan.pdfium.name);
+        if force || !pdfium_dest.exists() {
             println!("Downloading PDFium ({PDFIUM_VERSION})...");
             let bytes = download_bytes(&client, &plan.pdfium.url).await?;
             verify_sha256(
@@ -236,12 +333,18 @@ pub async fn run_setup(
                 plan.pdfium.sha256,
                 allow_unverified,
             )?;
-            extract_so_from_tgz(&bytes, "libpdfium.so", &lib_dir, "libpdfium.so")?;
-            println!("  Installed {} (SHA-256 verified)", pdfium_so.display());
+            extract_lib_from_archive(
+                plan.pdfium_archive,
+                &bytes,
+                plan.pdfium_entry_prefix,
+                &lib_dir,
+                plan.pdfium.name,
+            )?;
+            println!("  Installed {} (SHA-256 verified)", pdfium_dest.display());
         } else {
             println!(
                 "  Skipping PDFium (already present at {})",
-                pdfium_so.display()
+                pdfium_dest.display()
             );
         }
     }
@@ -256,12 +359,24 @@ pub async fn run_setup(
             println!("Downloading {}...", spec.name);
             let bytes = download_bytes(&client, &spec.url).await?;
             verify_sha256(spec.name, &bytes, spec.sha256, allow_unverified)?;
-            atomic_write(&dest, &bytes)?;
-            println!(
-                "  Installed {} ({:.2} MiB)",
-                dest.display(),
-                bytes.len() as f64 / 1_048_576.0
-            );
+            if spec.name == "dict.txt" && plan.extract_dict_from_yml {
+                let yml = std::str::from_utf8(&bytes)
+                    .map_err(|e| format!("Invalid UTF-8 in inference.yml: {e}"))?;
+                let dict_text = extract_paddle_yml_dict(yml)?;
+                atomic_write(&dest, dict_text.as_bytes())?;
+                println!(
+                    "  Installed {} ({} tokens extracted from inference.yml)",
+                    dest.display(),
+                    dict_text.lines().count()
+                );
+            } else {
+                atomic_write(&dest, &bytes)?;
+                println!(
+                    "  Installed {} ({:.2} MiB)",
+                    dest.display(),
+                    bytes.len() as f64 / 1_048_576.0
+                );
+            }
         }
     }
 
@@ -289,6 +404,116 @@ async fn download_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, 
         .await
         .map(|b| b.to_vec())
         .map_err(|e| format!("Download body error ({url}): {e}"))
+}
+
+fn extract_lib_from_archive(
+    format: ArchiveFormat,
+    archive_bytes: &[u8],
+    name_prefix: &str,
+    dest_dir: &Path,
+    dest_filename: &str,
+) -> Result<(), String> {
+    match format {
+        ArchiveFormat::Tgz => {
+            extract_so_from_tgz(archive_bytes, name_prefix, dest_dir, dest_filename)
+        }
+        ArchiveFormat::Zip => {
+            extract_lib_from_zip(archive_bytes, name_prefix, dest_dir, dest_filename)
+        }
+    }
+}
+
+fn extract_lib_from_zip(
+    zip_bytes: &[u8],
+    name_prefix: &str,
+    dest_dir: &Path,
+    dest_filename: &str,
+) -> Result<(), String> {
+    // Bomb-capped ZIP extraction via `sqwsh` (avoids adding an extra zip crate for Windows archives)
+    let limits = ZipMemLimits {
+        max_entry_bytes: 256 * 1024 * 1024,
+        max_total_bytes: 256 * 1024 * 1024,
+        max_entries: 4096,
+        max_ratio: 100.0,
+    };
+    let needle = name_prefix.to_ascii_lowercase();
+    let entries = read_zip_matching_bounded(
+        zip_bytes,
+        |entry_path| {
+            let fname = entry_path.rsplit(['/', '\\']).next().unwrap_or(entry_path);
+            let lower = fname.to_ascii_lowercase();
+            lower == needle || lower.starts_with(&needle)
+        },
+        limits,
+    )
+    .map_err(|e| format!("Failed reading zip archive: {e}"))?;
+
+    let (_, bytes) = entries
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("Zip archive did not contain a file matching '{name_prefix}'"))?;
+    let target = dest_dir.join(dest_filename);
+    atomic_write(&target, &bytes)
+}
+
+/// Extract newline-delimited `dict.txt` tokens from a PP-OCRv6 `inference.yml` `character_dict:` list.
+pub fn extract_paddle_yml_dict(yml: &str) -> Result<String, String> {
+    let mut in_dict = false;
+    let mut out = String::new();
+    let mut count = 0usize;
+
+    for raw_line in yml.lines() {
+        let trimmed = raw_line.trim();
+        if !in_dict {
+            if trimmed == "character_dict:" {
+                in_dict = true;
+            }
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix("  - ") {
+            let token = unquote_yaml_scalar(rest);
+            out.push_str(&token);
+            out.push('\n');
+            count += 1;
+        } else if !raw_line.starts_with("  ") && !trimmed.is_empty() {
+            break;
+        }
+    }
+
+    if count == 0 {
+        return Err("No `character_dict:` entries found in inference.yml".to_string());
+    }
+    Ok(out)
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return raw[1..raw.len() - 1].replace("''", "'");
+    }
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut s = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => s.push('"'),
+                    Some('\\') => s.push('\\'),
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some(other) => {
+                        s.push('\\');
+                        s.push(other);
+                    }
+                    None => s.push('\\'),
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        return s;
+    }
+    raw.to_string()
 }
 
 fn extract_so_from_tgz(
@@ -360,23 +585,59 @@ mod tests {
 
     #[test]
     fn setup_plan_pins_urls_and_hashes() {
-        let x64 = build_setup_plan("x86_64", "en").expect("x86_64 plan");
-        assert!(x64.ort.url.contains("linux-x64"));
-        assert!(x64.ort.sha256.is_some());
-        assert!(x64.pdfium.url.contains(PDFIUM_VERSION));
-        assert!(x64.pdfium.url.contains("linux-x64"));
-        assert!(x64.pdfium.sha256.is_some());
-        assert_eq!(x64.model_downloads.len(), 4);
-        assert!(x64.model_downloads.iter().all(|m| m.sha256.is_some()));
+        for lang in ["en", "latin", "cjk", "cyrillic", "arabic", "v6"] {
+            let x64 = build_setup_plan_for_os("linux", "x86_64", lang).expect("linux x64 plan");
+            assert!(x64.ort.url.contains("linux-x64"));
+            assert!(x64.ort.sha256.is_some());
+            assert!(x64.pdfium.url.contains(PDFIUM_VERSION));
+            assert!(x64.pdfium.url.contains("linux-x64"));
+            assert!(x64.pdfium.sha256.is_some());
+            assert_eq!(x64.model_downloads.len(), 4);
+            assert!(
+                x64.model_downloads.iter().all(|m| m.sha256.is_some()),
+                "every file in lang '{lang}' must have a pinned SHA-256"
+            );
+        }
 
-        let arm_latin = build_setup_plan("aarch64", "latin").expect("aarch64 latin plan");
-        assert!(arm_latin.ort.url.contains("linux-aarch64"));
-        assert!(arm_latin.pdfium.url.contains("linux-arm64"));
-        assert!(arm_latin.model_downloads[1].url.contains("/latin/"));
-        assert!(arm_latin.model_downloads[1].sha256.is_none());
+        let arm_cyr = build_setup_plan_for_os("linux", "aarch64", "cyrillic").expect("arm cyrillic");
+        assert!(arm_cyr.ort.url.contains("linux-aarch64"));
+        assert!(arm_cyr.pdfium.url.contains("linux-arm64"));
+        assert!(arm_cyr.model_downloads[1].url.contains("/eslav/rec.onnx"));
 
-        assert!(build_setup_plan("mips64", "en").is_err());
-        assert!(build_setup_plan("x86_64", "klingon").is_err());
+        let v6 = build_setup_plan_for_os("linux", "x86_64", "v6").expect("v6 plan");
+        assert!(v6.extract_dict_from_yml);
+        assert!(v6.model_downloads[0].url.contains("PP-OCRv6_small_det_onnx"));
+        assert!(v6.model_downloads[1].url.contains("PP-OCRv6_small_rec_onnx"));
+
+        let win = build_setup_plan_for_os("windows", "x86_64", "en").expect("win x64 plan");
+        assert_eq!(win.ort.name, "onnxruntime.dll");
+        assert_eq!(win.ort_archive, ArchiveFormat::Zip);
+        assert!(win.ort.url.contains("onnxruntime-win-x64"));
+        assert_eq!(win.pdfium.name, "pdfium.dll");
+        assert_eq!(win.pdfium_archive, ArchiveFormat::Tgz);
+        assert!(win.pdfium.url.contains("pdfium-win-x64.tgz"));
+
+        assert!(build_setup_plan_for_os("linux", "mips64", "en").is_err());
+        assert!(build_setup_plan_for_os("macos", "aarch64", "en").is_err());
+        assert!(build_setup_plan_for_os("linux", "x86_64", "klingon").is_err());
+    }
+
+    #[test]
+    fn extracts_ppocrv6_yaml_character_dict() {
+        let sample = "\
+PostProcess:
+  name: CTCLabelDecode
+  character_dict:
+  - '!'
+  - '\"'
+  - ''''
+  - A
+  - 中
+NextSection:
+  foo: bar
+";
+        let dict = extract_paddle_yml_dict(sample).expect("parse character_dict");
+        assert_eq!(dict, "!\n\"\n'\nA\n中\n");
     }
 
     #[test]

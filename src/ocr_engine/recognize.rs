@@ -7,8 +7,8 @@ use ort::value::TensorRef;
 
 use super::warp::resize_rgb_into;
 use super::{
-    ScratchBuffers, ORIENT_FLIP_CONFIDENCE, ORIENT_INPUT_HEIGHT, ORIENT_INPUT_WIDTH,
-    RECOGNIZE_MAX_WIDTH, RECOGNIZE_STRIP_HEIGHT,
+    first_input_name, ScratchBuffers, ORIENT_FLIP_CONFIDENCE, ORIENT_INPUT_HEIGHT,
+    ORIENT_INPUT_WIDTH, RECOGNIZE_MAX_WIDTH, RECOGNIZE_STRIP_HEIGHT,
 };
 use crate::types::SquizError;
 
@@ -19,6 +19,7 @@ pub(crate) fn classify_orientation(
 ) -> Result<(), SquizError> {
     const ORIENT_BATCH_SIZE: usize = 16;
     let hw = (ORIENT_INPUT_WIDTH as usize) * (ORIENT_INPUT_HEIGHT as usize);
+    let input_name = first_input_name(cls);
 
     for chunk in crops.chunks_mut(ORIENT_BATCH_SIZE) {
         let bs = chunk.len();
@@ -68,7 +69,7 @@ pub(crate) fn classify_orientation(
         ))
         .map_err(|e| SquizError::internal(format!("Orientation tensor error: {e}")))?;
         let outputs = cls
-            .run(ort::inputs!["x" => tensor])
+            .run(ort::inputs![input_name.as_str() => tensor])
             .map_err(|e| SquizError::internal(format!("Orientation inference error: {e}")))?;
         let (_, probs) = outputs[0]
             .try_extract_tensor::<f32>()
@@ -106,6 +107,7 @@ pub(crate) fn run_recognition(
     items.sort_by_key(|&(_, tw)| tw);
 
     let mut results = Vec::with_capacity(crops.len());
+    let input_name = first_input_name(rec);
 
     // 2. Batch similar-width lines (spread <= 1.25x) so GEMM amortizes rec.onnx weight loads across lines
     let mut cursor = 0usize;
@@ -176,7 +178,7 @@ pub(crate) fn run_recognition(
         ))
         .map_err(|e| SquizError::internal(format!("Rec tensor error: {e}")))?;
         let outputs = rec
-            .run(ort::inputs!["x" => tensor])
+            .run(ort::inputs![input_name.as_str() => tensor])
             .map_err(|e| SquizError::internal(format!("Rec inference error: {e}")))?;
 
         let (shape, logits) = outputs[0]

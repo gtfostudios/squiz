@@ -6,7 +6,9 @@
 //! break-even arithmetic/pixel thresholds.
 
 use crate::caps::{cpu_caps, CpuCaps, CpuTier};
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -19,13 +21,15 @@ pub struct GpuAvailability {
     pub nvidia_or_dxg: bool,
     /// At least one Vulkan ICD manifest exists under `/usr/share/vulkan/icd.d` or `/etc/vulkan/icd.d`.
     pub vulkan_icd_present: bool,
+    /// Windows Direct3D 12 / DXGI runtime DLLs are present (DirectML candidate).
+    pub directml_available: bool,
 }
 
 impl GpuAvailability {
     /// Returns `true` when the host appears capable of initializing a headless GPU backend.
     #[must_use]
     pub const fn any_usable(&self) -> bool {
-        self.drm_render_node || self.nvidia_or_dxg
+        self.drm_render_node || self.nvidia_or_dxg || self.directml_available
     }
 }
 
@@ -59,14 +63,29 @@ fn detect_gpu_availability() -> GpuAvailability {
             drm_render_node,
             nvidia_or_dxg,
             vulkan_icd_present,
+            directml_available: false,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let sys32 = Path::new(&sys_root).join("System32");
+        let directml_available =
+            sys32.join("d3d12.dll").exists() && sys32.join("dxgi.dll").exists();
+        GpuAvailability {
+            drm_render_node: false,
+            nvidia_or_dxg: false,
+            vulkan_icd_present: false,
+            directml_available,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         GpuAvailability {
             drm_render_node: false,
             nvidia_or_dxg: false,
             vulkan_icd_present: false,
+            directml_available: false,
         }
     }
 }
@@ -246,6 +265,7 @@ mod tests {
             drm_render_node: true,
             nvidia_or_dxg: true,
             vulkan_icd_present: true,
+            directml_available: false,
         };
         let router = WorkloadRouter::new(*cpu_caps(), gpu, false);
 
@@ -269,6 +289,30 @@ mod tests {
         });
         assert_eq!(batch_video.backend, ExecutionBackend::GpuCompute);
 
+        // Windows DirectML host with persistent daemon workload escalates to GPU compute.
+        let win_dml = WorkloadRouter::new(
+            *cpu_caps(),
+            GpuAvailability {
+                drm_render_node: false,
+                nvidia_or_dxg: false,
+                vulkan_icd_present: false,
+                directml_available: true,
+            },
+            false,
+        );
+        assert_eq!(
+            win_dml
+                .select(WorkloadProfile {
+                    total_pixels: 1280 * 800 * 30,
+                    frame_count: 30,
+                    lifecycle: LifecycleMode::PersistentDaemon,
+                    gpu_backend_compiled: true,
+                    ..WorkloadProfile::default()
+                })
+                .backend,
+            ExecutionBackend::GpuCompute
+        );
+
         // Headless server with no GPU: always degrades cleanly to CPU SIMD.
         let headless = WorkloadRouter::new(
             *cpu_caps(),
@@ -276,6 +320,7 @@ mod tests {
                 drm_render_node: false,
                 nvidia_or_dxg: false,
                 vulkan_icd_present: false,
+                directml_available: false,
             },
             false,
         );

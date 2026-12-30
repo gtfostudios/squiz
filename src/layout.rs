@@ -84,21 +84,24 @@ fn xy_cut_recursive(
         return;
     }
 
-    // 2. First check for a clean full-region vertical whitespace gutter
+    // 2. First check for a clean full-region vertical whitespace gutter,
+    //    unless the region is a row-aligned table that should stay intact for GFM recovery.
     if let Some(split_x) = find_vertical_gutter(boxes, indices, min_x, max_x, median_h) {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for &i in indices {
-            if (boxes[i].x1 + boxes[i].x2) * 0.5 < split_x {
-                left.push(i);
-            } else {
-                right.push(i);
+        if !looks_like_aligned_table(boxes, indices, split_x, min_x, max_x, median_h) {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            for &i in indices {
+                if (boxes[i].x1 + boxes[i].x2) * 0.5 < split_x {
+                    left.push(i);
+                } else {
+                    right.push(i);
+                }
             }
-        }
-        if left.len() >= 2 && right.len() >= 2 {
-            xy_cut_recursive(boxes, &left, median_h, depth + 1, out);
-            xy_cut_recursive(boxes, &right, median_h, depth + 1, out);
-            return;
+            if left.len() >= 2 && right.len() >= 2 {
+                xy_cut_recursive(boxes, &left, median_h, depth + 1, out);
+                xy_cut_recursive(boxes, &right, median_h, depth + 1, out);
+                return;
+            }
         }
     }
 
@@ -172,6 +175,120 @@ fn find_vertical_gutter(
     }
 
     best_mid
+}
+
+/// Detect whether a region with a vertical gutter is actually a row-aligned table rather than
+/// multi-column flowing prose. Prevents XY-Cut from slicing wide-gutter PDF tables vertically.
+fn looks_like_aligned_table(
+    boxes: &[LayoutBox],
+    indices: &[usize],
+    split_x: f32,
+    min_x: f32,
+    max_x: f32,
+    median_h: f32,
+) -> bool {
+    let region_w = max_x - min_x;
+    if region_w <= 1.0 || indices.len() < 4 {
+        return false;
+    }
+
+    // 1. Group boxes into horizontal visual rows by baseline proximity
+    let mut sorted: Vec<&LayoutBox> = indices.iter().map(|&i| &boxes[i]).collect();
+    sorted.sort_by(|a, b| a.y_mid().total_cmp(&b.y_mid()).then_with(|| a.x1.total_cmp(&b.x1)));
+
+    let y_tol = (median_h * 0.5).max(4.0);
+    let mut rows: Vec<Vec<&LayoutBox>> = Vec::new();
+    for b in sorted {
+        if let Some(last) = rows.last_mut() {
+            if (b.y_mid() - last[0].y_mid()).abs() <= y_tol {
+                last.push(b);
+                continue;
+            }
+        }
+        rows.push(vec![b]);
+    }
+    if rows.len() < 2 {
+        return false;
+    }
+
+    // 2. Measure cross-gutter baseline synchronization and cell compactness
+    let col_gap_thresh = (median_h * 1.6).max(16.0);
+    let mut shared_rows = 0usize;
+    let mut total_cell_w = 0.0f32;
+    let mut cell_widths: Vec<f32> = Vec::new();
+    let mut row_bands: Vec<(f32, f32)> = Vec::new();
+
+    for row in &rows {
+        let mut r = row.clone();
+        r.sort_by(|a, b| a.x1.total_cmp(&b.x1));
+        let has_left = r.iter().any(|b| b.x2 <= split_x);
+        let has_right = r.iter().any(|b| b.x1 >= split_x);
+        if !(has_left && has_right) {
+            continue;
+        }
+        shared_rows += 1;
+
+        // Merge closely spaced words on the same row into logical cell spans
+        let mut cells: Vec<(f32, f32)> = Vec::new();
+        for b in r {
+            if let Some(last) = cells.last_mut() {
+                if b.x1 - last.1 < col_gap_thresh {
+                    last.1 = last.1.max(b.x2);
+                    continue;
+                }
+            }
+            cells.push((b.x1, b.x2));
+        }
+
+        for &(cx1, cx2) in &cells {
+            let cw = (cx2 - cx1).max(0.0);
+            total_cell_w += cw;
+            cell_widths.push(cw);
+            if let Some(band) = row_bands
+                .iter_mut()
+                .find(|(bx1, bx2)| cx1 <= *bx2 + 12.0 && cx2 >= *bx1 - 12.0)
+            {
+                band.0 = band.0.min(cx1);
+                band.1 = band.1.max(cx2);
+            } else {
+                row_bands.push((cx1, cx2));
+            }
+        }
+    }
+
+    if shared_rows < 2 || cell_widths.is_empty() {
+        return false;
+    }
+    let sync_ratio = shared_rows as f32 / rows.len() as f32;
+    if sync_ratio < 0.65 {
+        return false;
+    }
+
+    // Merge overlapping column X-bands across shared rows
+    row_bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged_bands: Vec<(f32, f32)> = Vec::new();
+    for (s, e) in row_bands {
+        if let Some(last) = merged_bands.last_mut() {
+            if s <= last.1 + 8.0 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged_bands.push((s, e));
+    }
+
+    cell_widths.sort_by(|a, b| a.total_cmp(b));
+    let median_cell_w = cell_widths[cell_widths.len() / 2];
+    let avg_fill_ratio = (total_cell_w / shared_rows as f32) / region_w;
+
+    // 3. Distinguish tables from 2-column flowing prose:
+    //    - 3..=12 aligned column bands with compact cells/whitespace are tables.
+    //    - 2 aligned column bands are tables when cells are short or sparse (filled <= 65%
+    //      or median cell width <= 10 * median_h), unlike wide wrapped prose columns (~75-90% fill).
+    if (3..=12).contains(&merged_bands.len()) {
+        return avg_fill_ratio <= 0.72 || median_cell_w <= median_h * 12.0;
+    }
+    merged_bands.len() == 2 && (avg_fill_ratio <= 0.65 || median_cell_w <= median_h * 10.0)
 }
 
 /// Find a horizontal split that separates full-width banner/header blocks from multi-column body blocks.
@@ -628,5 +745,41 @@ mod tests {
         assert_eq!(count, 8);
         assert_eq!(pages[0], "Body of page one.");
         assert_eq!(pages[3], "Body of page four.");
+    }
+
+    #[test]
+    fn table_guard_keeps_wide_gutter_three_col_table_intact() {
+        // Mirrors a real PDF page with a short heading above a 3-column wide-gutter table
+        let boxes = vec![
+            LayoutBox { id: 0, x1: 72.0, y1: 40.0, x2: 195.0, y2: 56.0 },
+            // Row 1: Region | Units | Revenue
+            LayoutBox { id: 1, x1: 72.0, y1: 80.0, x2: 108.0, y2: 91.0 },
+            LayoutBox { id: 2, x1: 200.0, y1: 80.0, x2: 228.0, y2: 91.0 },
+            LayoutBox { id: 3, x1: 330.0, y1: 80.0, x2: 374.0, y2: 91.0 },
+            // Row 2: APAC | 14200 | 842000
+            LayoutBox { id: 4, x1: 72.0, y1: 100.0, x2: 102.0, y2: 111.0 },
+            LayoutBox { id: 5, x1: 200.0, y1: 100.0, x2: 232.0, y2: 111.0 },
+            LayoutBox { id: 6, x1: 330.0, y1: 100.0, x2: 368.0, y2: 111.0 },
+            // Row 3: EMEA | 11950 | 715500
+            LayoutBox { id: 7, x1: 72.0, y1: 120.0, x2: 104.0, y2: 131.0 },
+            LayoutBox { id: 8, x1: 200.0, y1: 120.0, x2: 232.0, y2: 131.0 },
+            LayoutBox { id: 9, x1: 330.0, y1: 120.0, x2: 368.0, y2: 131.0 },
+        ];
+        let groups = segment_reading_order(&boxes, false);
+        assert_eq!(groups.len(), 1, "wide-gutter table must not be split into columns: {groups:?}");
+    }
+
+    #[test]
+    fn table_guard_keeps_wide_gutter_two_col_key_value_table_intact() {
+        let boxes = vec![
+            LayoutBox { id: 0, x1: 50.0, y1: 80.0, x2: 130.0, y2: 91.0 },
+            LayoutBox { id: 1, x1: 360.0, y1: 80.0, x2: 410.0, y2: 91.0 },
+            LayoutBox { id: 2, x1: 50.0, y1: 100.0, x2: 125.0, y2: 111.0 },
+            LayoutBox { id: 3, x1: 360.0, y1: 100.0, x2: 415.0, y2: 111.0 },
+            LayoutBox { id: 4, x1: 50.0, y1: 120.0, x2: 135.0, y2: 131.0 },
+            LayoutBox { id: 5, x1: 360.0, y1: 120.0, x2: 405.0, y2: 131.0 },
+        ];
+        let groups = segment_reading_order(&boxes, false);
+        assert_eq!(groups.len(), 1, "wide-gutter 2-col table must stay intact: {groups:?}");
     }
 }

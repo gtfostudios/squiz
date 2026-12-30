@@ -5,7 +5,7 @@
 ## 1. Prerequisites
 
 - Rust 1.82 or newer (`cargo`, `rustc`)
-- Linux `x86_64` or `aarch64` (for automated `squiz setup` downloads of ONNX Runtime and PDFium)
+- Linux (`x86_64` or `aarch64`) or Windows (`x86_64`) for automated `squiz setup` downloads of ONNX Runtime and PDFium
 
 ## 2. Build from Source
 
@@ -13,6 +13,9 @@
 git clone https://github.com/gtfostudios/squiz.git
 cd squiz
 cargo build --release
+# Optional GPU execution providers:
+#   Linux CUDA/OpenVINO : cargo build --release --features gpu
+#   Windows DirectML    : cargo build --release --features directml
 ```
 
 The release binary is written to `target/release/squiz`.
@@ -35,9 +38,12 @@ squiz setup --dir ~/.local/share/squiz --dry-run
 
 # Download and verify pinned ONNX Runtime (1.31.1), PDFium (chromium/8230), and PP-OCRv4/v5 models
 squiz setup --dir ~/.local/share/squiz
+
+# Or install the unified 50-language PP-OCRv6 Small pack
+squiz setup --dir ~/.local/share/squiz --lang v6
 ```
 
-Pinned downloads (`libonnxruntime.so`, `libpdfium.so`, `det.onnx`, `cls.onnx`, and English `rec.onnx` / `dict.txt`) are verified against compiled SHA-256 digests before extraction. Non-English language packs require `--allow-unverified` until their digests are pinned.
+All built-in downloads (`libonnxruntime.so` / `onnxruntime.dll`, `libpdfium.so` / `pdfium.dll`, and every language pack: `en`, `latin`, `cjk`, `cyrillic`, `arabic`, `v6`) are verified against compiled SHA-256 digests before extraction.
 
 When `/opt/squiz` does not exist, `squiz` automatically checks `~/.local/share/squiz/{lib,models}` (or `$XDG_DATA_HOME/squiz`).
 
@@ -72,7 +78,7 @@ Configuration precedence (highest wins):
 | `SQUIZ_MAX_FILE_BYTES` | `26214400` | Maximum accepted input size in bytes (25 MiB) |
 | `SQUIZ_MAX_PDF_PAGES` | `120` | Maximum PDF pages processed per request |
 | `SQUIZ_MAX_CONCURRENT` | `2` | Maximum concurrent conversion jobs |
-| `SQUIZ_THREADS` | host CPUs | ONNX Runtime intra-op CPU threads (also falls back to `OMP_NUM_THREADS`) |
+| `SQUIZ_THREADS` | `min(CPUs, 8)` | ONNX Runtime intra-op CPU threads (also falls back to `OMP_NUM_THREADS`) |
 | `SQUIZ_DPI` | `220` | Rasterization DPI for scanned PDF pages (72 to 600) |
 | `SQUIZ_DET_LIMIT_SIDE` | `960` | Longest side limit in px for text detection (320 to 2560) |
 | `SQUIZ_USE_ANGLE_CLS` | `false` | Enable optional 180-degree textline orientation classifier (`cls.onnx`) |

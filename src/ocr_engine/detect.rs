@@ -10,8 +10,8 @@ use super::geometry::{
 };
 use super::warp::resize_rgb_into;
 use super::{
-    ScratchBuffers, DETECT_MAX_REGIONS, DETECT_PIXEL_THRESH, DETECT_QUAD_EXPANSION,
-    DETECT_REGION_SCORE_MIN,
+    first_input_name, ScratchBuffers, DETECT_MAX_REGIONS, DETECT_PIXEL_THRESH,
+    DETECT_QUAD_EXPANSION, DETECT_REGION_SCORE_MIN,
 };
 use crate::types::SquizError;
 
@@ -60,13 +60,14 @@ pub(crate) fn run_detection(
     const BIAS_BGR: [f32; 3] = [-0.485 / 0.229, -0.456 / 0.224, -0.406 / 0.225];
     squiz_hw::rgb_u8_to_bgr_nchw_f32(resized_raw, ch_b, ch_g, ch_r, SCALE_BGR, BIAS_BGR);
 
+    let input_name = first_input_name(det);
     let input_tensor = TensorRef::from_array_view((
         [1usize, 3, det_h as usize, det_w as usize],
         &*tensor_slice,
     ))
     .map_err(|e| SquizError::internal(format!("Det tensor error: {e}")))?;
     let outputs = det
-        .run(ort::inputs!["x" => input_tensor])
+        .run(ort::inputs![input_name.as_str() => input_tensor])
         .map_err(|e| SquizError::internal(format!("Det inference error: {e}")))?;
 
     let (shape, prob_map) = outputs[0]

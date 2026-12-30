@@ -487,7 +487,11 @@ fn local_name(raw: &[u8]) -> &[u8] {
 }
 
 /// Pure-Rust OpenDocument Text (`.odt`) parser via `sqwsh` bounded ZIP + `quick-xml`.
+/// Supports headings, paragraphs, list items, inline whitespace tags, and GFM tables.
 fn parse_odt(raw: &[u8]) -> Result<String, SquizError> {
+    const MAX_COL_REPEAT: usize = 64;
+    const MAX_ROW_REPEAT: usize = 16;
+
     let xml_bytes = read_zip_entry_bounded(raw, "content.xml", ZipMemLimits::default())
         .map_err(|e| SquizError::bad_request(format!("Invalid or unsafe ODT archive: {e}")))?;
 
@@ -495,50 +499,189 @@ fn parse_odt(raw: &[u8]) -> Result<String, SquizError> {
     reader.config_mut().trim_text(false);
     let mut blocks: Vec<String> = Vec::new();
     let mut buf = Vec::new();
+
+    // Paragraph / heading / list state
     let mut cur = String::new();
     let mut in_block = false;
     let mut heading_level: usize = 0;
+    let mut in_list_item = false;
+    let mut list_item_emitted = false;
+
+    // Table state (outermost table renders as GFM; LibreOffice repeat attributes are safely capped)
+    let mut table_depth: usize = 0;
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut in_row = false;
+    let mut row_repeat: usize = 1;
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut in_cell = false;
+    let mut cell_repeat: usize = 1;
+    let mut cur_cell = String::new();
+
+    let parse_repeat_attr = |e: &quick_xml::events::BytesStart<'_>, attr_local: &[u8], cap: usize| {
+        for attr in e.attributes().flatten() {
+            if local_name(attr.key.as_ref()) == attr_local {
+                if let Ok(v) = attr.unescape_value() {
+                    return v.parse::<usize>().unwrap_or(1).clamp(1, cap);
+                }
+            }
+        }
+        1
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let qn = e.name();
                 let name = local_name(qn.as_ref());
-                if name == b"h" {
-                    in_block = true;
-                    cur.clear();
-                    heading_level = 1;
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"outline-level" {
-                            if let Ok(v) = attr.unescape_value() {
-                                heading_level = v.parse::<usize>().unwrap_or(1).clamp(1, 6);
+                match name {
+                    b"table" => {
+                        table_depth += 1;
+                        if table_depth == 1 {
+                            table_rows.clear();
+                        }
+                    }
+                    b"table-row" if table_depth == 1 => {
+                        in_row = true;
+                        cur_row.clear();
+                        row_repeat = parse_repeat_attr(&e, b"number-rows-repeated", MAX_ROW_REPEAT);
+                    }
+                    b"table-cell" | b"covered-table-cell" if table_depth == 1 && in_row => {
+                        in_cell = true;
+                        cur_cell.clear();
+                        cell_repeat =
+                            parse_repeat_attr(&e, b"number-columns-repeated", MAX_COL_REPEAT);
+                    }
+                    b"list-item" if table_depth == 0 => {
+                        in_list_item = true;
+                        list_item_emitted = false;
+                    }
+                    b"h" => {
+                        if table_depth == 0 {
+                            in_block = true;
+                            cur.clear();
+                            heading_level = 1;
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"outline-level" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        heading_level = v.parse::<usize>().unwrap_or(1).clamp(1, 6);
+                                    }
+                                }
+                            }
+                        } else if in_cell && !cur_cell.trim_end().is_empty() {
+                            cur_cell.push(' ');
+                        }
+                    }
+                    b"p" => {
+                        if table_depth == 0 {
+                            in_block = true;
+                            cur.clear();
+                            heading_level = 0;
+                        } else if in_cell && !cur_cell.trim_end().is_empty() {
+                            cur_cell.push(' ');
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qn = e.name();
+                let name = local_name(qn.as_ref());
+                match name {
+                    b"table-cell" | b"covered-table-cell" if table_depth == 1 && in_row => {
+                        let rep =
+                            parse_repeat_attr(&e, b"number-columns-repeated", MAX_COL_REPEAT);
+                        for _ in 0..rep {
+                            cur_row.push(String::new());
+                        }
+                    }
+                    b"s" => {
+                        let count = parse_repeat_attr(&e, b"c", 8);
+                        let target = if in_cell {
+                            Some(&mut cur_cell)
+                        } else if in_block {
+                            Some(&mut cur)
+                        } else {
+                            None
+                        };
+                        if let Some(dst) = target {
+                            for _ in 0..count {
+                                dst.push(' ');
                             }
                         }
                     }
-                } else if name == b"p" {
-                    in_block = true;
-                    cur.clear();
-                    heading_level = 0;
+                    b"tab" | b"line-break" => {
+                        if in_cell {
+                            cur_cell.push(' ');
+                        } else if in_block {
+                            cur.push(' ');
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(Event::Text(e)) if in_block => {
-                if let Ok(t) = e.unescape() {
-                    cur.push_str(&t);
+            Ok(Event::Text(e)) => {
+                if in_cell {
+                    if let Ok(t) = e.unescape() {
+                        cur_cell.push_str(&t);
+                    }
+                } else if in_block {
+                    if let Ok(t) = e.unescape() {
+                        cur.push_str(&t);
+                    }
                 }
             }
             Ok(Event::End(e)) => {
                 let qn = e.name();
                 let name = local_name(qn.as_ref());
-                if (name == b"h" || name == b"p") && in_block {
-                    in_block = false;
-                    let t = cur.trim();
-                    if !t.is_empty() {
-                        if heading_level > 0 {
-                            blocks.push(format!("{} {t}", "#".repeat(heading_level)));
-                        } else {
-                            blocks.push(t.to_string());
+                match name {
+                    b"h" | b"p" if table_depth == 0 && in_block => {
+                        in_block = false;
+                        let t = cur.trim();
+                        if !t.is_empty() {
+                            if heading_level > 0 {
+                                blocks.push(format!("{} {t}", "#".repeat(heading_level)));
+                            } else if in_list_item && !list_item_emitted {
+                                blocks.push(format!("- {t}"));
+                                list_item_emitted = true;
+                            } else {
+                                blocks.push(t.to_string());
+                            }
                         }
                     }
+                    b"list-item" if table_depth == 0 => {
+                        in_list_item = false;
+                        list_item_emitted = false;
+                    }
+                    b"table-cell" | b"covered-table-cell" if table_depth == 1 && in_cell => {
+                        in_cell = false;
+                        let cell_text = cur_cell.split_whitespace().collect::<Vec<_>>().join(" ");
+                        for _ in 0..cell_repeat {
+                            cur_row.push(cell_text.clone());
+                        }
+                    }
+                    b"table-row" if table_depth == 1 && in_row => {
+                        in_row = false;
+                        // Strip LibreOffice trailing empty filler cells while keeping interior empty cells
+                        while cur_row.last().is_some_and(|c| c.is_empty()) {
+                            cur_row.pop();
+                        }
+                        if !cur_row.is_empty() {
+                            for _ in 0..row_repeat {
+                                table_rows.push(cur_row.clone());
+                            }
+                        }
+                    }
+                    b"table" if table_depth > 0 => {
+                        table_depth -= 1;
+                        if table_depth == 0 && !table_rows.is_empty() {
+                            let md = render_markdown_table(&table_rows);
+                            if !md.is_empty() {
+                                blocks.push(md);
+                            }
+                            table_rows.clear();
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Eof) => break,
@@ -959,5 +1102,119 @@ Content-Transfer-Encoding: base64\r\n\
             "etc/passwd\\# injected"
         );
         assert_eq!(sanitize_archive_heading("/docs/./note.md"), "docs/note.md");
+    }
+
+    #[test]
+    fn parses_odt_headings_lists_and_tables_with_repeat_guard() {
+        use std::io::Write as _;
+        let content_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+  <office:body>
+    <office:text>
+      <text:h text:outline-level="1">Quarterly<text:s/>Summary</text:h>
+      <text:list>
+        <text:list-item><text:p>First item</text:p></text:list-item>
+        <text:list-item><text:p>Second item</text:p></text:list-item>
+      </text:list>
+      <table:table table:name="Metrics">
+        <table:table-row>
+          <table:table-cell><text:p>Region</text:p></table:table-cell>
+          <table:table-cell><text:p>Units</text:p></table:table-cell>
+          <table:table-cell><text:p>Notes</text:p></table:table-cell>
+          <table:table-cell table:number-columns-repeated="1024"/>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell><text:p>APAC</text:p></table:table-cell>
+          <table:table-cell/>
+          <table:table-cell><text:p>Line A</text:p><text:p>Line B</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row table:number-rows-repeated="100">
+          <table:table-cell table:number-columns-repeated="1024"/>
+        </table:table-row>
+      </table:table>
+    </office:text>
+  </office:body>
+</office:document-content>"#;
+        // Build a minimal stored ZIP in-memory (no external zip-writer dep required)
+        let mut zip_bytes = Vec::new();
+        let name = b"content.xml";
+        let data = content_xml.as_bytes();
+        // Minimal CRC32 (IEEE 802.3)
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc = !crc;
+        let len = data.len() as u32;
+        let nlen = name.len() as u16;
+        // Local file header
+        let _ = zip_bytes.write_all(&0x0403_4B50u32.to_le_bytes());
+        let _ = zip_bytes.write_all(&20u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&crc.to_le_bytes());
+        let _ = zip_bytes.write_all(&len.to_le_bytes());
+        let _ = zip_bytes.write_all(&len.to_le_bytes());
+        let _ = zip_bytes.write_all(&nlen.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(name);
+        let _ = zip_bytes.write_all(data);
+        let cd_off = zip_bytes.len() as u32;
+        // Central directory header
+        let _ = zip_bytes.write_all(&0x0201_4B50u32.to_le_bytes());
+        let _ = zip_bytes.write_all(&20u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&20u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&crc.to_le_bytes());
+        let _ = zip_bytes.write_all(&len.to_le_bytes());
+        let _ = zip_bytes.write_all(&len.to_le_bytes());
+        let _ = zip_bytes.write_all(&nlen.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u32.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u32.to_le_bytes());
+        let _ = zip_bytes.write_all(name);
+        let cd_size = zip_bytes.len() as u32 - cd_off;
+        // End of central directory
+        let _ = zip_bytes.write_all(&0x0605_4B50u32.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&1u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&1u16.to_le_bytes());
+        let _ = zip_bytes.write_all(&cd_size.to_le_bytes());
+        let _ = zip_bytes.write_all(&cd_off.to_le_bytes());
+        let _ = zip_bytes.write_all(&0u16.to_le_bytes());
+
+        let md = parse_odt(&zip_bytes).expect("valid odt with table");
+        assert!(md.contains("# Quarterly Summary"), "md={md}");
+        assert!(md.contains("- First item"), "md={md}");
+        assert!(md.contains("| Region | Units | Notes |"), "md={md}");
+        assert!(md.contains("| APAC |  | Line A Line B |"), "md={md}");
+        // Ensure the 1024 repeated empty filler cells did NOT explode column count
+        assert_eq!(
+            md.lines()
+                .find(|l| l.starts_with("| Region"))
+                .unwrap()
+                .matches('|')
+                .count(),
+            4
+        );
     }
 }

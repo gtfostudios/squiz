@@ -408,8 +408,8 @@ prefer_quantized = false
 # Smart INT8 policy ("off", "on", or "auto" = enable INT8 only when AVX-VNNI / AVX-512 is detected).
 quantized = "off"
 
-# ONNX Runtime execution provider ("auto", "cpu", "cuda", "xnnpack", "openvino").
-# "auto" obeys the Headless GPU Cold-Start Crossover Law: CPU SIMD for one-shot CLI, GPU/OpenVINO in persistent daemons.
+# ONNX Runtime execution provider ("auto", "cpu", "cuda", "xnnpack", "openvino", "directml").
+# "auto" obeys the Headless GPU Cold-Start Crossover Law: CPU SIMD for one-shot CLI, GPU/OpenVINO/DirectML in persistent daemons.
 execution_provider = "auto"
 
 [security]
