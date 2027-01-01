@@ -30,12 +30,52 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "ocr.prefer_quantized",
     "ocr.quantized",
     "ocr.execution_provider",
+    "pdf.backend",
     "security.sandbox",
 ];
 
 pub const DEFAULT_SYSTEM_CONFIG: &str = "/etc/squiz/config.toml";
 pub const DEFAULT_LIB_DIR: &str = "/opt/squiz/lib";
 pub const DEFAULT_MODELS_DIR: &str = "/opt/squiz/models";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PdfBackendKind {
+    /// Use PDFium when `libpdfium.so` is available; fall back to pure-Rust DinkyPdf when built with `dinkypdf-backend`.
+    #[default]
+    Auto,
+    /// Require the dynamically loaded PDFium backend (`libpdfium.so`).
+    Pdfium,
+    /// Require the pure-Rust DinkyPdf backend (requires `--features dinkypdf-backend`).
+    DinkyPdf,
+}
+
+impl PdfBackendKind {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "pdfium" => Ok(Self::Pdfium),
+            "dinkypdf" => Ok(Self::DinkyPdf),
+            other => Err(format!(
+                "Invalid pdf.backend '{other}': expected one of auto, pdfium, dinkypdf"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pdfium => "pdfium",
+            Self::DinkyPdf => "dinkypdf",
+        }
+    }
+}
+
+impl std::fmt::Display for PdfBackendKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,7 +84,23 @@ pub struct FileConfig {
     pub paths: PathsConfig,
     pub limits: LimitsConfig,
     pub ocr: OcrSectionConfig,
+    pub pdf: PdfSectionConfig,
     pub security: SecuritySectionConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdfSectionConfig {
+    /// PDF engine backend ("auto", "pdfium", or "dinkypdf").
+    pub backend: String,
+}
+
+impl Default for PdfSectionConfig {
+    fn default() -> Self {
+        Self {
+            backend: "auto".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +211,7 @@ pub struct AppConfig {
     pub ocr_dpi: u16,
     pub max_concurrent: usize,
     pub idle_unload_secs: u64,
+    pub pdf_backend: PdfBackendKind,
     pub sandbox_mode: SandboxMode,
     pub ocr_cfg: SquizOcrConfig,
 }
@@ -255,6 +312,9 @@ impl AppConfig {
         if let Some(v) = env_opt2("SQUIZ_EXECUTION_PROVIDER", "SQUIZ_EP") {
             fc.ocr.execution_provider = v;
         }
+        if let Some(v) = env_opt("SQUIZ_PDF_BACKEND") {
+            fc.pdf.backend = v;
+        }
         if let Some(v) = env_opt("SQUIZ_SANDBOX") {
             fc.security.sandbox = v;
         }
@@ -309,6 +369,7 @@ impl AppConfig {
         }
 
         let execution_provider = ExecutionProviderChoice::parse(&fc.ocr.execution_provider)?;
+        let pdf_backend = PdfBackendKind::parse(&fc.pdf.backend)?;
         let sandbox_mode = parse_sandbox_mode(&fc.security.sandbox)?;
         let quantized_policy = if fc.ocr.prefer_quantized {
             QuantizedPolicy::On
@@ -324,6 +385,7 @@ impl AppConfig {
             ocr_dpi: fc.ocr.dpi.clamp(72, 600),
             max_concurrent: fc.limits.max_concurrent.max(1),
             idle_unload_secs: fc.ocr.idle_unload_secs,
+            pdf_backend,
             sandbox_mode,
             ocr_cfg: SquizOcrConfig {
                 lib_dir,
@@ -339,6 +401,14 @@ impl AppConfig {
                 expected_frames: 1,
             },
         })
+    }
+
+    /// Apply an explicit CLI `--pdf-backend` override onto the loaded configuration.
+    pub fn with_pdf_backend_override(mut self, raw: Option<&str>) -> Result<Self, String> {
+        if let Some(v) = raw {
+            self.pdf_backend = PdfBackendKind::parse(v)?;
+        }
+        Ok(self)
     }
 }
 
@@ -412,6 +482,11 @@ quantized = "off"
 # "auto" obeys the Headless GPU Cold-Start Crossover Law: CPU SIMD for one-shot CLI, GPU/OpenVINO/DirectML in persistent daemons.
 execution_provider = "auto"
 
+[pdf]
+# PDF parsing & rasterization backend ("auto", "pdfium", or "dinkypdf").
+# "auto" uses PDFium when `libpdfium.so` is present, falling back to pure-Rust DinkyPdf if built with `--features dinkypdf-backend`.
+backend = "auto"
+
 [security]
 # Optional Linux Landlock + W^X seccomp-bpf kernel self-sandbox for `serve` and `mcp` ("off", "auto", or "strict").
 sandbox = "off"
@@ -452,6 +527,21 @@ mod tests {
         assert_eq!(parsed.paths.models_dir, DEFAULT_MODELS_DIR);
         assert_eq!(parsed.limits.max_pdf_pages, 120);
         assert_eq!(parsed.ocr.dpi, 220);
+        assert_eq!(parsed.pdf.backend, "auto");
+    }
+
+    #[test]
+    fn parses_pdf_backend_kind_values() {
+        assert_eq!(PdfBackendKind::parse("auto").unwrap(), PdfBackendKind::Auto);
+        assert_eq!(
+            PdfBackendKind::parse("PDFIUM").unwrap(),
+            PdfBackendKind::Pdfium
+        );
+        assert_eq!(
+            PdfBackendKind::parse("dinkypdf").unwrap(),
+            PdfBackendKind::DinkyPdf
+        );
+        assert!(PdfBackendKind::parse("unknown").is_err());
     }
 
     #[test]

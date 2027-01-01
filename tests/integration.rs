@@ -675,3 +675,65 @@ fn cli_ai_mode_selftest_convert_batch_setup_and_errors() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_pdf_backend_flag_and_env_validation() {
+    let bin = env!("CARGO_BIN_EXE_squiz");
+    let root = std::env::temp_dir().join(format!("squiz-backend-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let pdf_path = root.join("sample.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.7\n%%EOF\n").unwrap();
+
+    // 1. Invalid `--pdf-backend` value is rejected clearly
+    let bad_flag = Command::new(bin)
+        .args([
+            "convert",
+            &pdf_path.to_string_lossy(),
+            "--pdf-backend",
+            "bogus",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_flag.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_flag.stderr);
+    assert!(
+        bad_stderr.contains("Invalid pdf.backend"),
+        "unexpected stderr: {bad_stderr}"
+    );
+
+    // 2. Invalid `SQUIZ_PDF_BACKEND` env var is rejected clearly
+    let bad_env = Command::new(bin)
+        .env("SQUIZ_PDF_BACKEND", "nope")
+        .args(["convert", &pdf_path.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(!bad_env.status.success());
+    let bad_env_stderr = String::from_utf8_lossy(&bad_env.stderr);
+    assert!(
+        bad_env_stderr.contains("Invalid pdf.backend"),
+        "unexpected stderr: {bad_env_stderr}"
+    );
+
+    // 3. Requesting `--pdf-backend dinkypdf` without the feature explains how to enable it
+    #[cfg(not(feature = "dinkypdf-backend"))]
+    {
+        let pb_out = Command::new(bin)
+            .args([
+                "convert",
+                &pdf_path.to_string_lossy(),
+                "--pdf-backend",
+                "dinkypdf",
+            ])
+            .output()
+            .unwrap();
+        assert!(!pb_out.status.success());
+        let pb_stderr = String::from_utf8_lossy(&pb_out.stderr);
+        assert!(
+            pb_stderr.contains("--features dinkypdf-backend"),
+            "unexpected stderr: {pb_stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

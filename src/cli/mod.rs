@@ -32,6 +32,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub ai: bool,
 
+    /// PDF parsing & rasterization backend: auto, pdfium, or dinkypdf (env: SQUIZ_PDF_BACKEND)
+    #[arg(long, global = true, value_name = "BACKEND")]
+    pub pdf_backend: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }

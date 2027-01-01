@@ -65,7 +65,8 @@ pub async fn run_mcp_stdio(cfg: AppConfig, raw_roots: Vec<PathBuf>) -> Result<()
     let mut ocr_cfg = cfg.ocr_cfg.clone();
     ocr_cfg.lifecycle = squiz_hw::LifecycleMode::PersistentDaemon;
     let ocr = Arc::new(SquizOcr::new(ocr_cfg));
-    let pdf = Arc::new(PdfEngine::spawn(
+    let pdf = Arc::new(PdfEngine::with_backend(
+        cfg.pdf_backend,
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
         cfg.ocr_dpi,

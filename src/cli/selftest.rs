@@ -19,7 +19,8 @@ pub fn run_selftest(
 ) -> Result<(), String> {
     let suite_start = Instant::now();
     let ocr = Arc::new(SquizOcr::new(cfg.ocr_cfg.clone()));
-    let pdf = Arc::new(PdfEngine::spawn(
+    let pdf = Arc::new(PdfEngine::with_backend(
+        cfg.pdf_backend,
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
         cfg.ocr_dpi,

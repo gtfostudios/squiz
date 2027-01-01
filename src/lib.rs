@@ -17,6 +17,8 @@ pub mod ocr_engine;
 pub mod office;
 pub mod pages;
 pub mod pdf;
+#[cfg(feature = "dinkypdf-backend")]
+pub mod pdf_dinkypdf;
 pub mod server;
 pub mod types;
 

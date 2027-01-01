@@ -1,6 +1,14 @@
-//! PDF-to-Markdown and scanned-PDF rasterization via dynamically loaded `libpdfium.so` (`pdfium-render`).
-//! Owns a dedicated single-thread PDFium actor (zero `unsafe Send`) for thread-safe native text layout
-//! reconstruction (multi-column XY-Cut + GFM table recovery) and pipelined RGB rasterization into `SquizOcr`.
+//! PDF-to-Markdown and scanned-PDF rasterization behind a pluggable [`PdfBackend`] architecture.
+//!
+//! - [`PdfiumBackend`]: default dynamically loaded `libpdfium.so` (`pdfium-render`) backend running
+//!   inside a dedicated single-thread actor (zero `unsafe Send`).
+//! - `DinkyPdfBackend` (`--features dinkypdf-backend`, in [`crate::pdf_dinkypdf`]): pure-Rust,
+//!   multi-thread-safe PDF parser, layout extractor, and analytic CPU rasterizer with zero native
+//!   shared-library requirement.
+//!
+//! Both backends feed the shared [`layout_runs_to_markdown`] (XY-Cut reading order + aligned GFM
+//! table reconstruction) and [`finalize_pdf_document`] (running header/footer stripping + page join)
+//! pipeline so Markdown output stays consistent across backends.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -10,13 +18,30 @@ use std::thread;
 use image::RgbImage;
 use pdfium_render::prelude::*;
 
+use crate::config::PdfBackendKind;
 use crate::layout::{
     join_paragraph_lines, segment_reading_order, split_line_into_cells,
     strip_running_headers_footers, try_render_aligned_table, LayoutBox, LineCell,
 };
 use crate::ocr_engine::SquizOcr;
 use crate::pages::{clean_markdown, parse_page_selection, round2, word_count};
-use crate::types::{DocumentOutput, ConvertMode, OcrBoxOut, SquizError, PageResult};
+#[cfg(feature = "dinkypdf-backend")]
+use crate::pdf_dinkypdf::DinkyPdfBackend;
+use crate::types::{ConvertMode, DocumentOutput, OcrBoxOut, PageResult, SquizError};
+
+/// Common contract implemented by PDF parsing, layout extraction, and OCR rasterization backends.
+pub trait PdfBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn convert_pdf_bytes(
+        &self,
+        raw: Vec<u8>,
+        mode: ConvertMode,
+        page_spec: Option<String>,
+        single_column: bool,
+        include_boxes: bool,
+    ) -> Result<DocumentOutput, SquizError>;
+}
 
 struct PdfRequest {
     raw: Vec<u8>,
@@ -27,7 +52,8 @@ struct PdfRequest {
     reply: mpsc::Sender<Result<DocumentOutput, SquizError>>,
 }
 
-pub struct PdfEngine {
+/// Dynamically loaded `libpdfium.so` backend owning a lazy single-threaded worker actor.
+pub struct PdfiumBackend {
     lib_dir: PathBuf,
     max_pdf_pages: usize,
     ocr_dpi: u16,
@@ -35,10 +61,10 @@ pub struct PdfEngine {
     tx: OnceLock<Result<mpsc::Sender<PdfRequest>, String>>,
 }
 
-impl PdfEngine {
-    /// Create a lazy PDFium engine handle. The dedicated worker thread and `libpdfium.so`
+impl PdfiumBackend {
+    /// Create a lazy PDFium backend handle. The dedicated worker thread and `libpdfium.so`
     /// are only initialized on the first PDF request (zero thread/RAM cost for non-PDF runs).
-    pub fn spawn(
+    pub fn new(
         lib_dir: PathBuf,
         max_pdf_pages: usize,
         ocr_dpi: u16,
@@ -96,8 +122,14 @@ impl PdfEngine {
         });
         res.as_ref().map_err(|e| SquizError::internal(e.clone()))
     }
+}
 
-    pub fn convert_pdf_bytes(
+impl PdfBackend for PdfiumBackend {
+    fn name(&self) -> &'static str {
+        "pdfium"
+    }
+
+    fn convert_pdf_bytes(
         &self,
         raw: Vec<u8>,
         mode: ConvertMode,
@@ -120,6 +152,129 @@ impl PdfEngine {
             .recv()
             .map_err(|_| SquizError::internal("PDFium worker dropped reply"))?
     }
+}
+
+/// Top-level PDF engine dispatcher routing between [`PdfiumBackend`] and opt-in `DinkyPdfBackend`.
+pub struct PdfEngine {
+    backend_kind: PdfBackendKind,
+    #[cfg(feature = "dinkypdf-backend")]
+    lib_dir: PathBuf,
+    pdfium: PdfiumBackend,
+    #[cfg(feature = "dinkypdf-backend")]
+    dinkypdf: DinkyPdfBackend,
+    #[cfg(feature = "dinkypdf-backend")]
+    auto_pdfium_available: OnceLock<bool>,
+}
+
+impl PdfEngine {
+    /// Create a lazy PDF engine handle using `PdfBackendKind::Auto` (preserves public library API).
+    pub fn spawn(
+        lib_dir: PathBuf,
+        max_pdf_pages: usize,
+        ocr_dpi: u16,
+        ocr_engine: Arc<SquizOcr>,
+    ) -> Self {
+        Self::with_backend(
+            PdfBackendKind::Auto,
+            lib_dir,
+            max_pdf_pages,
+            ocr_dpi,
+            ocr_engine,
+        )
+    }
+
+    /// Create a lazy PDF engine handle with an explicit [`PdfBackendKind`] selection policy.
+    pub fn with_backend(
+        backend_kind: PdfBackendKind,
+        lib_dir: PathBuf,
+        max_pdf_pages: usize,
+        ocr_dpi: u16,
+        ocr_engine: Arc<SquizOcr>,
+    ) -> Self {
+        #[cfg(feature = "dinkypdf-backend")]
+        let dinkypdf = DinkyPdfBackend::new(max_pdf_pages, ocr_dpi, Arc::clone(&ocr_engine));
+        #[cfg(feature = "dinkypdf-backend")]
+        let lib_dir_copy = lib_dir.clone();
+
+        let pdfium = PdfiumBackend::new(lib_dir, max_pdf_pages, ocr_dpi, ocr_engine);
+
+        Self {
+            backend_kind,
+            #[cfg(feature = "dinkypdf-backend")]
+            lib_dir: lib_dir_copy,
+            pdfium,
+            #[cfg(feature = "dinkypdf-backend")]
+            dinkypdf,
+            #[cfg(feature = "dinkypdf-backend")]
+            auto_pdfium_available: OnceLock::new(),
+        }
+    }
+
+    /// Configured backend selection mode (`auto`, `pdfium`, or `dinkypdf`).
+    pub fn backend_kind(&self) -> PdfBackendKind {
+        self.backend_kind
+    }
+
+    #[cfg(feature = "dinkypdf-backend")]
+    fn has_pdfium(&self) -> bool {
+        *self
+            .auto_pdfium_available
+            .get_or_init(|| probe_pdfium_available(&self.lib_dir))
+    }
+
+    /// Resolve the active [`PdfBackend`] for this engine according to [`PdfBackendKind`] and build features.
+    fn resolve_backend(&self) -> Result<&dyn PdfBackend, SquizError> {
+        match self.backend_kind {
+            PdfBackendKind::Pdfium => Ok(&self.pdfium),
+            PdfBackendKind::DinkyPdf => {
+                #[cfg(feature = "dinkypdf-backend")]
+                {
+                    Ok(&self.dinkypdf)
+                }
+                #[cfg(not(feature = "dinkypdf-backend"))]
+                {
+                    Err(SquizError::bad_request(
+                        "DinkyPdf PDF backend is not enabled in this build. Rebuild squiz with `--features dinkypdf-backend`, or use `--pdf-backend pdfium` / `--pdf-backend auto`.",
+                    ))
+                }
+            }
+            PdfBackendKind::Auto => {
+                #[cfg(feature = "dinkypdf-backend")]
+                {
+                    if self.has_pdfium() {
+                        Ok(&self.pdfium)
+                    } else {
+                        Ok(&self.dinkypdf)
+                    }
+                }
+                #[cfg(not(feature = "dinkypdf-backend"))]
+                {
+                    Ok(&self.pdfium)
+                }
+            }
+        }
+    }
+
+    pub fn convert_pdf_bytes(
+        &self,
+        raw: Vec<u8>,
+        mode: ConvertMode,
+        page_spec: Option<String>,
+        single_column: bool,
+        include_boxes: bool,
+    ) -> Result<DocumentOutput, SquizError> {
+        let backend = self.resolve_backend()?;
+        backend.convert_pdf_bytes(raw, mode, page_spec, single_column, include_boxes)
+    }
+}
+
+#[cfg(feature = "dinkypdf-backend")]
+fn probe_pdfium_available(lib_dir: &PathBuf) -> bool {
+    let local_lib = Pdfium::pdfium_platform_library_name_at_path(lib_dir);
+    if Pdfium::bind_to_library(&local_lib).is_ok() {
+        return true;
+    }
+    Pdfium::bind_to_system_library().is_ok()
 }
 
 fn load_pdfium(lib_dir: &PathBuf) -> Result<Pdfium, SquizError> {
@@ -299,9 +454,27 @@ fn process_pdf(
         });
     }
 
-    let mut pages_out: Vec<PageResult> = page_slots.into_iter().flatten().collect();
+    let pages_out: Vec<PageResult> = page_slots.into_iter().flatten().collect();
+    Ok(finalize_pdf_document(
+        pages_out,
+        total_pages,
+        &used_methods,
+        &confidences,
+        doc_title,
+    ))
+}
 
-    // 4. Strip repeated running headers/footers across multi-page PDFs (>= 3 pages)
+/// Finalize per-page results into a normalized [`DocumentOutput`]: strips repeated running
+/// headers/footers on multi-page PDFs (`>= 3` pages), joins pages with Markdown markers,
+/// and computes overall conversion method and mean OCR confidence.
+pub(crate) fn finalize_pdf_document(
+    mut pages_out: Vec<PageResult>,
+    total_pages: usize,
+    used_methods: &BTreeSet<&'static str>,
+    confidences: &[f64],
+    doc_title: Option<String>,
+) -> DocumentOutput {
+    // 1. Strip repeated running headers/footers across multi-page PDFs (>= 3 pages)
     if pages_out.len() >= 3 {
         let mut page_mds: Vec<String> = pages_out.iter().map(|p| p.markdown.clone()).collect();
         if strip_running_headers_footers(&mut page_mds) > 0 {
@@ -313,7 +486,7 @@ fn process_pdf(
         }
     }
 
-    // 5. Join pages with clean Markdown page separators
+    // 2. Join pages with clean Markdown page separators
     let full_md = if pages_out.len() == 1 {
         pages_out[0].markdown.clone()
     } else {
@@ -344,7 +517,7 @@ fn process_pdf(
         ))
     };
 
-    Ok(DocumentOutput {
+    DocumentOutput {
         markdown: full_md,
         processed_pages: pages_out.len(),
         pages: pages_out,
@@ -353,7 +526,7 @@ fn process_pdf(
         avg_confidence: avg_conf,
         detected_ext: ".pdf".to_string(),
         title: doc_title,
-    })
+    }
 }
 
 /// Returns `true` when a PDF page contains an embedded raster image covering >= 25% of page area.
@@ -420,30 +593,26 @@ fn rasterize_page(page: &PdfPage<'_>, dpi: u16) -> Result<RgbImage, SquizError> 
     }
 }
 
+/// Positioned text run in top-down page coordinates (`y_top < y_bottom`, `x1 < x2`).
 #[derive(Debug)]
-struct TextRun {
-    text: String,
-    x1: f32,
-    x2: f32,
-    y_top: f32,
-    y_bottom: f32,
-    font_size: f32,
-    is_bold: bool,
+pub(crate) struct TextRun {
+    pub text: String,
+    pub x1: f32,
+    pub x2: f32,
+    pub y_top: f32,
+    pub y_bottom: f32,
+    pub font_size: f32,
+    pub is_bold: bool,
 }
 
 /// Fast native PDF layout-to-Markdown reconstructor using PDFium text segments & font metrics.
-/// Supports multi-column XY-Cut reading order, native aligned GFM tables, `#`/`##`/`###` headings,
-/// bullet lists, and paragraph grouping.
 fn extract_structured_page_markdown(page: &PdfPage<'_>, single_column: bool) -> String {
     let Ok(page_text) = page.text() else {
         return String::new();
     };
     let page_h = page.height().value;
 
-    // 1. Collect text runs with top-down Y coordinates and font size/weight
     let mut runs: Vec<TextRun> = Vec::new();
-    let mut font_sizes: Vec<f32> = Vec::new();
-
     for seg in page_text.segments().iter() {
         let txt = seg.text();
         let trimmed = txt.trim();
@@ -473,7 +642,6 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>, single_column: bool) -> 
                     fname.contains("bold") || fname.contains("heavy") || fname.contains("black");
             }
         }
-        font_sizes.push(fsize);
         runs.push(TextRun {
             text: trimmed.to_string(),
             x1,
@@ -485,15 +653,23 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>, single_column: bool) -> 
         });
     }
 
+    layout_runs_to_markdown(runs, single_column)
+}
+
+/// Shared native PDF layout-to-Markdown reconstructor used by both [`PdfiumBackend`] and
+/// `DinkyPdfBackend`. Supports multi-column XY-Cut reading order, native aligned GFM tables,
+/// `#`/`##`/`###` headings, bullet lists, and paragraph grouping.
+pub(crate) fn layout_runs_to_markdown(runs: Vec<TextRun>, single_column: bool) -> String {
     if runs.is_empty() {
         return String::new();
     }
 
-    // 2. Estimate median body font size for heading detection
+    // 1. Estimate median body font size for heading detection
+    let mut font_sizes: Vec<f32> = runs.iter().map(|r| r.font_size).collect();
     font_sizes.sort_by(|a, b| a.total_cmp(b));
     let body_size = font_sizes[font_sizes.len() / 2].max(8.0);
 
-    // 3. Segment runs into reading-order column regions (unless single_column or tabular)
+    // 2. Segment runs into reading-order column regions (unless single_column or tabular)
     let layout_boxes: Vec<LayoutBox> = runs
         .iter()
         .enumerate()
@@ -516,7 +692,7 @@ fn extract_structured_page_markdown(page: &PdfPage<'_>, single_column: bool) -> 
                 .then_with(|| a.x1.total_cmp(&b.x1))
         });
 
-        // Group runs into visual lines
+        // 3. Group runs into visual lines
         let mut lines: Vec<Vec<&TextRun>> = Vec::new();
         for r in region_runs {
             let fits_last = if let Some(last) = lines.last() {
@@ -658,4 +834,98 @@ fn render_region_lines(lines: Vec<Vec<&TextRun>>, body_size: f32, blocks: &mut V
 
     flush_table(&mut table_buf, blocks);
     flush_para(&mut cur_para, blocks);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(not(feature = "dinkypdf-backend"))]
+    use crate::config::AppConfig;
+
+    #[test]
+    fn layout_runs_reconstructs_heading_paragraph_and_gfm_table() {
+        let runs = vec![
+            TextRun {
+                text: "Annual Report".into(),
+                x1: 50.0,
+                x2: 260.0,
+                y_top: 40.0,
+                y_bottom: 62.0,
+                font_size: 20.0,
+                is_bold: true,
+            },
+            TextRun {
+                text: "Summary line one.".into(),
+                x1: 50.0,
+                x2: 200.0,
+                y_top: 90.0,
+                y_bottom: 102.0,
+                font_size: 11.0,
+                is_bold: false,
+            },
+            TextRun {
+                text: "Metric".into(),
+                x1: 50.0,
+                x2: 110.0,
+                y_top: 130.0,
+                y_bottom: 142.0,
+                font_size: 11.0,
+                is_bold: true,
+            },
+            TextRun {
+                text: "Value".into(),
+                x1: 220.0,
+                x2: 280.0,
+                y_top: 130.0,
+                y_bottom: 142.0,
+                font_size: 11.0,
+                is_bold: true,
+            },
+            TextRun {
+                text: "Latency".into(),
+                x1: 50.0,
+                x2: 110.0,
+                y_top: 148.0,
+                y_bottom: 160.0,
+                font_size: 11.0,
+                is_bold: false,
+            },
+            TextRun {
+                text: "12 ms".into(),
+                x1: 220.0,
+                x2: 280.0,
+                y_top: 148.0,
+                y_bottom: 160.0,
+                font_size: 11.0,
+                is_bold: false,
+            },
+        ];
+        let md = layout_runs_to_markdown(runs, false);
+        assert!(md.contains("# Annual Report"), "got:\n{md}");
+        assert!(md.contains("Summary line one."), "got:\n{md}");
+        assert!(md.contains("| Metric | Value |"), "got:\n{md}");
+        assert!(md.contains("| Latency | 12 ms |"), "got:\n{md}");
+    }
+
+    #[cfg(not(feature = "dinkypdf-backend"))]
+    #[test]
+    fn dinkypdf_backend_request_errors_helpfully_without_feature() {
+        let cfg = AppConfig::load(None, None, None, None, None).unwrap();
+        let ocr = Arc::new(SquizOcr::new(cfg.ocr_cfg));
+        let engine = PdfEngine::with_backend(
+            PdfBackendKind::DinkyPdf,
+            PathBuf::from("/nonexistent/lib"),
+            10,
+            150,
+            ocr,
+        );
+        let err = engine
+            .convert_pdf_bytes(b"%PDF-1.7\n".to_vec(), ConvertMode::Auto, None, false, false)
+            .expect_err("must fail without dinkypdf-backend feature");
+        assert!(
+            err.detail.contains("--features dinkypdf-backend"),
+            "unexpected error detail: {}",
+            err.detail
+        );
+    }
 }

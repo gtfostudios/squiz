@@ -40,9 +40,11 @@ fn main() {
     };
     let as_ai = cli.ai;
     let cfg_path = cli.config.as_deref();
+    let pdf_backend = cli.pdf_backend.as_deref();
 
     let result: Result<(), String> = match cli.command {
         None => AppConfig::load(cfg_path, None, None, None, None)
+            .and_then(|cfg| cfg.with_pdf_backend_override(pdf_backend))
             .and_then(|cfg| build_tokio_runtime()?.block_on(run_server(cfg))),
         Some(Commands::Serve {
             host,
@@ -56,6 +58,7 @@ fn main() {
             lib_dir.as_deref(),
             models_dir.as_deref(),
         )
+        .and_then(|cfg| cfg.with_pdf_backend_override(pdf_backend))
         .and_then(|cfg| build_tokio_runtime()?.block_on(run_server(cfg))),
         Some(Commands::Convert {
             file,
@@ -81,7 +84,9 @@ fn main() {
             None,
             lib_dir.as_deref(),
             models_dir.as_deref(),
-        ) {
+        )
+        .and_then(|cfg| cfg.with_pdf_backend_override(pdf_backend))
+        {
             Ok(cfg) => run_convert_cli(
                 &cfg,
                 &file,
@@ -137,7 +142,9 @@ fn main() {
             None,
             lib_dir.as_deref(),
             models_dir.as_deref(),
-        ) {
+        )
+        .and_then(|cfg| cfg.with_pdf_backend_override(pdf_backend))
+        {
             Ok(cfg) => run_selftest(&cfg, &dir, as_ai, top),
             Err(e) => Err(e),
         },
@@ -155,6 +162,7 @@ fn main() {
             lib_dir.as_deref(),
             models_dir.as_deref(),
         )
+        .and_then(|cfg| cfg.with_pdf_backend_override(pdf_backend))
         .and_then(|cfg| build_tokio_runtime()?.block_on(run_mcp_stdio(cfg, roots))),
     };
 

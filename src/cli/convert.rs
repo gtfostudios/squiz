@@ -57,7 +57,8 @@ pub fn run_convert_cli(
     let mode = ConvertMode::parse(&opts.mode_raw);
 
     let ocr = Arc::new(SquizOcr::new(cfg.ocr_cfg.clone()));
-    let pdf = Arc::new(PdfEngine::spawn(
+    let pdf = Arc::new(PdfEngine::with_backend(
+        cfg.pdf_backend,
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
         cfg.ocr_dpi,
@@ -186,7 +187,8 @@ fn run_batch_convert_dir(
     batch_ocr_cfg.lifecycle = squiz_hw::LifecycleMode::OneShotCli;
     batch_ocr_cfg.expected_frames = files.len().min(u32::MAX as usize) as u32;
     let ocr = Arc::new(SquizOcr::new(batch_ocr_cfg));
-    let pdf = Arc::new(PdfEngine::spawn(
+    let pdf = Arc::new(PdfEngine::with_backend(
+        cfg.pdf_backend,
         cfg.ocr_cfg.lib_dir.clone(),
         cfg.max_pdf_pages,
         cfg.ocr_dpi,
